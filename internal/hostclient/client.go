@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +18,7 @@ const (
 	defaultLANDialTimeout = 800 * time.Millisecond
 	defaultReconnectMin   = 250 * time.Millisecond
 	defaultReconnectMax   = 10 * time.Second
+	defaultStableConn     = 2 * time.Second
 )
 
 // Status describes the live transport state of a Client.
@@ -96,6 +96,9 @@ func NewClientWithOptions(profile HostProfile, opts ClientOptions) *Client {
 	}
 	if opts.ReconnectMax <= 0 {
 		opts.ReconnectMax = defaultReconnectMax
+	}
+	if opts.ReconnectMax < opts.ReconnectMin {
+		opts.ReconnectMax = opts.ReconnectMin
 	}
 	code, _ := e2e.DecodeConnectCode(profile.ConnectCode)
 	return &Client{
@@ -175,83 +178,87 @@ func (c *Client) emitEvent(ev Event) {
 	}
 }
 
+func (c *Client) stableThreshold() time.Duration {
+	if c.opts.ReconnectMax > 0 && c.opts.ReconnectMax < defaultStableConn {
+		return c.opts.ReconnectMax
+	}
+	return defaultStableConn
+}
+
+func (c *Client) waitBackoff(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-c.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (c *Client) runLoop() {
 	backoff := c.opts.ReconnectMin
-	attempt := 0
-	for {
-		if c.ctx.Err() != nil {
-			return
-		}
+	for attempt := 0; c.ctx.Err() == nil; attempt++ {
 		if attempt == 0 {
 			c.setStatus("connecting", "", 0, "")
 		} else {
 			c.setStatus("reconnecting", "", 0, "")
 		}
-		attempt++
 
-		wsConn, sess, transport, rttMs, err := c.dialAndHandshake(c.ctx)
-		if err != nil {
-			if errors.Is(err, e2e.ErrAuthFailed) {
-				c.setStatus("auth_failed", transport, 0, "pairing code mismatch or rotated")
-				return
-			}
-			state := "reconnecting"
-			if websocket.CloseStatus(err) == 4004 {
-				state = "offline"
-			}
-			c.setStatus(state, "", 0, err.Error())
-			timer := time.NewTimer(backoff)
-			select {
-			case <-c.ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			backoff *= 2
-			if backoff > c.opts.ReconnectMax {
-				backoff = c.opts.ReconnectMax
-			}
-			continue
-		}
-
-		backoff = c.opts.ReconnectMin
-		c.connMu.Lock()
-		c.wsConn = wsConn
-		c.e2eSess = sess
-		c.connMu.Unlock()
-
-		c.setStatus("connected", transport, rttMs, "")
-
-		// Reconcile full session & pendingInteraction state right after connect/reconnect.
-		c.reconcileWg.Add(1)
-		go func() {
-			defer c.reconcileWg.Done()
-			c.reconcileOnConnect()
-		}()
-
-		readErr := c.readLoop(wsConn, sess)
-		c.dropActiveConn()
-		c.failAllPending()
-		if c.ctx.Err() != nil {
+		uptime, stopLoop := c.runAttempt()
+		if stopLoop || c.ctx.Err() != nil {
 			return
 		}
-		// Post-handshake transport/sequence errors (including ErrReplayOrDrop) close the
-		// session and reconnect with fresh ephemeral X25519 keys instead of locking out.
-		if readErr != nil {
-			c.setStatus("reconnecting", "", 0, readErr.Error())
+		if uptime >= c.stableThreshold() {
+			backoff = c.opts.ReconnectMin
 		}
-		timer := time.NewTimer(backoff)
-		select {
-		case <-c.ctx.Done():
-			timer.Stop()
+		if !c.waitBackoff(backoff) {
 			return
-		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > c.opts.ReconnectMax {
-			backoff = c.opts.ReconnectMax
-		}
+		backoff = min(backoff*2, c.opts.ReconnectMax)
 	}
+}
+
+// runAttempt dials, handshakes, and runs one connection lifecycle.
+// Returns connection uptime (0 if dial/handshake failed) and stopLoop=true on terminal auth failure.
+func (c *Client) runAttempt() (time.Duration, bool) {
+	wsConn, sess, transport, rttMs, err := c.dialAndHandshake(c.ctx)
+	if err != nil {
+		if errors.Is(err, e2e.ErrAuthFailed) {
+			c.setStatus("auth_failed", transport, 0, "pairing code mismatch or rotated")
+			return 0, true
+		}
+		state := "reconnecting"
+		if websocket.CloseStatus(err) == 4004 {
+			state = "offline"
+		}
+		c.setStatus(state, "", 0, err.Error())
+		return 0, false
+	}
+
+	connectedAt := time.Now()
+	c.connMu.Lock()
+	c.wsConn = wsConn
+	c.e2eSess = sess
+	c.connMu.Unlock()
+
+	c.setStatus("connected", transport, rttMs, "")
+	c.reconcileWg.Add(1)
+	go func() {
+		defer c.reconcileWg.Done()
+		c.reconcileOnConnect()
+	}()
+
+	readErr := c.readLoop(wsConn, sess)
+	c.dropActiveConn()
+	c.failAllPending()
+	if c.ctx.Err() != nil {
+		return time.Since(connectedAt), true
+	}
+	if readErr != nil {
+		c.setStatus("reconnecting", "", 0, readErr.Error())
+	}
+	return time.Since(connectedAt), false
 }
 
 func (c *Client) reconcileOnConnect() {
@@ -266,268 +273,4 @@ func (c *Client) reconcileOnConnect() {
 		Event:  "sessions.snapshot",
 		Data:   raw,
 	})
-}
-
-func (c *Client) dialAndHandshake(ctx context.Context) (*relayclient.ClientConn, *e2e.Session, string, int64, error) {
-	// 1. Local direct loopback
-	if c.profile.LocalURL != "" {
-		conn, sess, rtt, err := c.tryEndpoint(ctx, c.profile.LocalURL, 2*time.Second)
-		if err == nil {
-			return conn, sess, "local", rtt, nil
-		}
-		if errors.Is(err, e2e.ErrAuthFailed) || (c.profile.LANURL == "" && c.profile.RelayURL == "") {
-			return nil, nil, "local", 0, err
-		}
-	}
-	// 2. LAN-first short timeout (800ms)
-	if c.profile.LANURL != "" {
-		conn, sess, rtt, err := c.tryEndpoint(ctx, c.profile.LANURL, c.opts.LANDialTimeout)
-		if err == nil {
-			return conn, sess, "lan", rtt, nil
-		}
-		if errors.Is(err, e2e.ErrAuthFailed) || c.profile.RelayURL == "" {
-			return nil, nil, "lan", 0, err
-		}
-	}
-	// 3. Relay fallback
-	if c.profile.RelayURL != "" {
-		room, err := e2e.DeriveRoutingToken(c.connectCode)
-		if err != nil {
-			return nil, nil, "relay", 0, err
-		}
-		relayWSURL, err := relayclient.BuildRelayWSURL(c.profile.RelayURL, "client", room)
-		if err != nil {
-			return nil, nil, "relay", 0, err
-		}
-		conn, sess, rtt, err := c.tryEndpoint(ctx, relayWSURL, 5*time.Second)
-		if err != nil {
-			return nil, nil, "relay", 0, err
-		}
-		return conn, sess, "relay", rtt, nil
-	}
-	return nil, nil, "", 0, errors.New("hostclient: no endpoint configured")
-}
-
-func (c *Client) tryEndpoint(parent context.Context, wsURL string, timeout time.Duration) (*relayclient.ClientConn, *e2e.Session, int64, error) {
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-
-	start := time.Now()
-	conn, err := relayclient.DialClient(ctx, wsURL)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	ch, err := e2e.NewClientHandshake(c.connectCode)
-	if err != nil {
-		_ = conn.Close(websocket.StatusInternalError, "")
-		return nil, nil, 0, err
-	}
-	hiC, err := ch.Start()
-	if err != nil {
-		_ = conn.Close(websocket.StatusInternalError, "")
-		return nil, nil, 0, err
-	}
-	if err := conn.WriteFrame(ctx, hiC); err != nil {
-		_ = conn.Close(websocket.StatusGoingAway, "")
-		return nil, nil, 0, err
-	}
-	hiH, err := conn.ReadFrame(ctx)
-	if err != nil {
-		_ = conn.Close(websocket.StatusGoingAway, "")
-		return nil, nil, 0, err
-	}
-	okC, sess, err := ch.Finish(hiH)
-	if err != nil {
-		_ = conn.Close(websocket.StatusPolicyViolation, "auth_failed")
-		return nil, nil, 0, err
-	}
-	if err := conn.WriteFrame(ctx, okC); err != nil {
-		sess.Close()
-		_ = conn.Close(websocket.StatusGoingAway, "")
-		return nil, nil, 0, err
-	}
-	return conn, sess, time.Since(start).Milliseconds(), nil
-}
-
-func (c *Client) readLoop(conn *relayclient.ClientConn, sess *e2e.Session) error {
-	for {
-		raw, err := conn.ReadFrame(c.ctx)
-		if err != nil {
-			return err
-		}
-		kind, pt, err := sess.Decrypt(raw)
-		if err != nil {
-			return err
-		}
-		switch kind {
-		case e2e.FrameKindJSON:
-			var env proto.Envelope
-			if err := json.Unmarshal(pt, &env); err != nil {
-				continue
-			}
-			switch env.Type {
-			case "res":
-				c.pendMu.Lock()
-				ch, ok := c.pending[env.ID]
-				if ok {
-					delete(c.pending, env.ID)
-				}
-				c.pendMu.Unlock()
-				if ok {
-					ch <- env
-					close(ch)
-				}
-			case "evt":
-				c.emitEvent(Event{
-					HostID: c.profile.ID,
-					Event:  env.Event,
-					Seq:    env.Seq,
-					Data:   env.Data,
-				})
-			}
-		case e2e.FrameKindPTY:
-			chanID, sub, payload, err := proto.DecodePTYFrame(pt)
-			if err != nil {
-				continue
-			}
-			chunk := PTYChunk{
-				HostID:        c.profile.ID,
-				TermChannelID: chanID,
-				Data:          append([]byte(nil), payload...),
-				Closed:        sub == proto.PTYSubClose,
-			}
-			select {
-			case c.ptyCh <- chunk:
-			case <-c.ctx.Done():
-				return c.ctx.Err()
-			}
-		}
-	}
-}
-
-func (c *Client) dropActiveConn() {
-	c.connMu.Lock()
-	ws := c.wsConn
-	sess := c.e2eSess
-	c.wsConn = nil
-	c.e2eSess = nil
-	c.connMu.Unlock()
-	if sess != nil {
-		sess.Close()
-	}
-	if ws != nil {
-		_ = ws.Close(websocket.StatusNormalClosure, "closing")
-	}
-}
-
-func (c *Client) dropConnIfSame(ws *relayclient.ClientConn, sess *e2e.Session) {
-	c.connMu.Lock()
-	matched := c.wsConn == ws && c.e2eSess == sess
-	if matched {
-		c.wsConn = nil
-		c.e2eSess = nil
-	}
-	c.connMu.Unlock()
-	if sess != nil {
-		sess.Close()
-	}
-	if matched && ws != nil {
-		_ = ws.Close(websocket.StatusGoingAway, "send_error")
-	}
-}
-
-func (c *Client) failAllPending() {
-	c.pendMu.Lock()
-	for id, ch := range c.pending {
-		close(ch)
-		delete(c.pending, id)
-	}
-	c.pendMu.Unlock()
-}
-
-func (c *Client) sendEncrypted(ctx context.Context, kind byte, payload []byte) error {
-	// Hold sendLock across reading active (ws, sess), Encrypt, and WriteFrame so wire
-	// frame order strictly matches txSeq order across reconnects and concurrent callers.
-	c.sendLock.Lock()
-	defer c.sendLock.Unlock()
-
-	c.connMu.RLock()
-	ws := c.wsConn
-	sess := c.e2eSess
-	c.connMu.RUnlock()
-	if ws == nil || sess == nil {
-		return relayclient.ErrNotConnected
-	}
-	ct, err := sess.Encrypt(kind, payload)
-	if err != nil {
-		return err
-	}
-	if err := ws.WriteFrame(ctx, ct); err != nil {
-		// txSeq was already incremented by Encrypt; immediately tear down this transport
-		// session so subsequent sends cannot desync txSeq and cause ErrReplayOrDrop.
-		c.dropConnIfSame(ws, sess)
-		return err
-	}
-	return nil
-}
-
-// Request sends an RPC method over the E2E channel and returns its JSON result.
-func (c *Client) Request(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	var rawParams json.RawMessage
-	if params != nil {
-		b, err := json.Marshal(params)
-		if err != nil {
-			return nil, err
-		}
-		rawParams = b
-	}
-	id := fmt.Sprintf("r-%d", c.nextReq.Add(1))
-	env := proto.Envelope{
-		Type:   "req",
-		ID:     id,
-		Method: method,
-		Params: rawParams,
-	}
-	raw, err := json.Marshal(env)
-	if err != nil {
-		return nil, err
-	}
-
-	respCh := make(chan proto.Envelope, 1)
-	c.pendMu.Lock()
-	c.pending[id] = respCh
-	c.pendMu.Unlock()
-
-	if err := c.sendEncrypted(ctx, e2e.FrameKindJSON, raw); err != nil {
-		c.pendMu.Lock()
-		delete(c.pending, id)
-		c.pendMu.Unlock()
-		return nil, err
-	}
-
-	select {
-	case resp, ok := <-respCh:
-		if !ok {
-			return nil, relayclient.ErrNotConnected
-		}
-		if resp.Error != nil {
-			return nil, fmt.Errorf("rpc %s (%s): %s", method, resp.Error.Code, resp.Error.Message)
-		}
-		return resp.Result, nil
-	case <-ctx.Done():
-		c.pendMu.Lock()
-		delete(c.pending, id)
-		c.pendMu.Unlock()
-		return nil, ctx.Err()
-	}
-}
-
-// WritePTY sends raw user keystrokes to an attached terminal channel.
-func (c *Client) WritePTY(ctx context.Context, termChannelID uint32, data []byte) error {
-	return c.sendEncrypted(ctx, e2e.FrameKindPTY, proto.EncodePTYFrame(termChannelID, proto.PTYSubData, data))
-}
-
-// ResizePTY sends a terminal resize binary frame to an attached terminal channel.
-func (c *Client) ResizePTY(ctx context.Context, termChannelID uint32, cols, rows uint16) error {
-	return c.sendEncrypted(ctx, e2e.FrameKindPTY, proto.EncodePTYFrame(termChannelID, proto.PTYSubResize, proto.EncodePTYResize(cols, rows)))
 }

@@ -280,6 +280,37 @@ func (d *Daemon) removeClientSessionIfSame(id string, target *clientSession) {
 	}
 }
 
+func (d *Daemon) handleHandshakeFrame(cs *clientSession, hs *e2e.HostHandshake, data []byte) bool {
+	if hs == nil {
+		return false
+	}
+	if data[0] == 0x10 {
+		hiH, err := hs.Accept(data)
+		if err != nil {
+			return false
+		}
+		return cs.sendRaw(d.ctx, hiH) == nil
+	}
+	established, err := hs.Confirm(data)
+	if err != nil {
+		return false
+	}
+	cs.mu.Lock()
+	if cs.closed {
+		cs.mu.Unlock()
+		established.Close()
+		return false
+	}
+	if cs.hsTimer != nil {
+		cs.hsTimer.Stop()
+		cs.hsTimer = nil
+	}
+	cs.sess = established
+	cs.hs = nil
+	cs.mu.Unlock()
+	return true
+}
+
 func (d *Daemon) handleClientRawFrame(cs *clientSession, data []byte) bool {
 	if len(data) == 0 {
 		return false
@@ -290,36 +321,8 @@ func (d *Daemon) handleClientRawFrame(cs *clientSession, data []byte) bool {
 	cs.mu.Unlock()
 
 	if sess == nil {
-		if hs == nil {
-			return false
-		}
-		if data[0] == 0x10 {
-			hiH, err := hs.Accept(data)
-			if err != nil {
-				return false
-			}
-			return cs.sendRaw(d.ctx, hiH) == nil
-		}
-		established, err := hs.Confirm(data)
-		if err != nil {
-			return false
-		}
-		cs.mu.Lock()
-		if cs.closed {
-			cs.mu.Unlock()
-			established.Close()
-			return false
-		}
-		if cs.hsTimer != nil {
-			cs.hsTimer.Stop()
-			cs.hsTimer = nil
-		}
-		cs.sess = established
-		cs.hs = nil
-		cs.mu.Unlock()
-		return true
+		return d.handleHandshakeFrame(cs, hs, data)
 	}
-
 	kind, pt, err := sess.Decrypt(data)
 	if err != nil {
 		return false
@@ -327,10 +330,7 @@ func (d *Daemon) handleClientRawFrame(cs *clientSession, data []byte) bool {
 	switch kind {
 	case e2e.FrameKindJSON:
 		var env proto.Envelope
-		if err := json.Unmarshal(pt, &env); err != nil {
-			return true
-		}
-		if env.Type == "req" {
+		if json.Unmarshal(pt, &env) == nil && env.Type == "req" {
 			go d.handleRPC(cs, env)
 		}
 		return true

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -22,7 +24,7 @@ func main() {
 		case "daemon":
 			os.Exit(runDaemonCLI(os.Args[2:]))
 		case "pair":
-			os.Exit(runPairCLI(os.Args[2:]))
+			os.Exit(runPairCLI(os.Args[2:], os.Stdout, os.Stderr))
 		case "-h", "--help", "help":
 			printUsage()
 			os.Exit(0)
@@ -44,8 +46,8 @@ Usage:
 `)
 }
 
-func runDaemonCLI(args []string) int {
-	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, error) {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	statePath := fs.String("state", daemon.DefaultStatePath(), "daemon.json state file path")
 	bridgeSock := fs.String("bridge-sock", "", "local Unix socket path for tea hc-bridge")
 	hcSock := fs.String("hc-sock", "", "herdr-core Unix socket path (defaults to HC_SOCKET / HC_SESSION)")
@@ -56,20 +58,19 @@ func runDaemonCLI(args []string) int {
 	relayToken := fs.String("relay-token", os.Getenv("TEA_RELAY_AUTH_TOKEN"), "Bearer token for tea-relay host auth")
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return daemon.Options{}, err
+	}
 
 	var sink notify.Sink = notify.NoopSink{}
 	if strings.TrimSpace(*webhookURL) != "" {
 		ws, err := notify.NewWebhookSink(*webhookURL, 5*time.Second)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid --notify-webhook: %v\n", err)
-			return 1
+			return daemon.Options{}, fmt.Errorf("invalid --notify-webhook: %w", err)
 		}
 		sink = ws
 	}
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	d, err := daemon.New(daemon.Options{
+	return daemon.Options{
 		StatePath:       *statePath,
 		BridgeSockPath:  *bridgeSock,
 		HCSocketPath:    *hcSock,
@@ -81,7 +82,18 @@ func runDaemonCLI(args []string) int {
 		TeaBinary:       *teaBin,
 		NotifySink:      sink,
 		Logger:          logger,
-	})
+	}, nil
+}
+
+func runDaemonCLI(args []string) int {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	opts, err := parseDaemonOptions(args, logger)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tea-hc daemon: %v\n", err)
+		return 1
+	}
+
+	d, err := daemon.New(opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tea-hc daemon init failed: %v\n", err)
 		return 1
@@ -101,57 +113,83 @@ func runDaemonCLI(args []string) int {
 		"host_id", d.StateSnapshot().HostID,
 		"local_url", d.LocalURL(),
 		"bridge_sock", d.BridgeSocketPath(),
-		"relay_enabled", strings.TrimSpace(*relayURL) != "",
+		"relay_enabled", strings.TrimSpace(opts.RelayURL) != "",
 	)
 	<-ctx.Done()
 	logger.Info("tea-hc daemon stopping")
 	return 0
 }
 
-func runPairCLI(args []string) int {
-	fs := flag.NewFlagSet("pair", flag.ExitOnError)
+func resolvePairEndpoints(st daemon.State, relayOverride, lanOverride string) (string, string, error) {
+	uRelay := strings.TrimSpace(relayOverride)
+	if uRelay == "" {
+		uRelay = st.RelayURL
+	}
+	uLAN := strings.TrimSpace(lanOverride)
+	if uLAN == "" {
+		uLAN = st.LANURL
+	}
+	if uRelay == "" {
+		return "", "", fmt.Errorf("no relay URL recorded yet; pass --relay wss://... or start tea-hc daemon --relay ...")
+	}
+	// Dry-run URL validation before mutating daemon.json (especially under --rotate).
+	if _, err := e2e.FormatPairingURI(e2e.PairingURI{
+		RelayURL:    uRelay,
+		LANURL:      uLAN,
+		ConnectCode: make([]byte, e2e.ConnectCodeSize),
+	}); err != nil {
+		return "", "", fmt.Errorf("invalid pairing endpoint URL: %w", err)
+	}
+	return uRelay, uLAN, nil
+}
+
+func loadExistingStateReadOnly(statePath string) (daemon.State, error) {
+	st, err := daemon.LoadState(statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return daemon.State{}, nil
+		}
+		return daemon.State{}, err
+	}
+	return st, nil
+}
+
+func runPairCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	statePath := fs.String("state", daemon.DefaultStatePath(), "daemon.json state file path")
 	relayURL := fs.String("relay", "", "override relay wss:// URL in output URI")
 	lanURL := fs.String("lan", "", "override LAN ws:// URL in output URI")
 	rotate := fs.Bool("rotate", false, "generate a new connectCode (invalidates existing paired clients)")
-	_ = fs.Parse(args)
-
-	var (
-		st  daemon.State
-		err error
-	)
-	if *rotate {
-		st, err = daemon.RotateStateConnectCode(*statePath)
-	} else {
-		st, err = daemon.LoadOrCreateState(*statePath)
+	if err := fs.Parse(args); err != nil {
+		return 1
 	}
+
+	existing, err := loadExistingStateReadOnly(*statePath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tea-hc pair failed: %v\n", err)
+		fmt.Fprintf(stderr, "tea-hc pair failed: %v\n", err)
+		return 1
+	}
+	primary, secondary, err := resolvePairEndpoints(existing, *relayURL, *lanURL)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 
-	uRelay := strings.TrimSpace(*relayURL)
-	if uRelay == "" {
-		uRelay = st.RelayURL
+	loadFn := daemon.LoadOrCreateState
+	if *rotate {
+		loadFn = daemon.RotateStateConnectCode
 	}
-	uLAN := strings.TrimSpace(*lanURL)
-	if uLAN == "" {
-		uLAN = st.LANURL
-	}
-	if uRelay == "" && uLAN == "" {
-		fmt.Fprintf(os.Stderr, "no relay or LAN URL recorded yet; pass --relay wss://... or start tea-hc daemon --relay ...\n")
+	st, err := loadFn(*statePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "tea-hc pair failed: %v\n", err)
 		return 1
 	}
+
 	code, err := e2e.DecodeConnectCode(st.ConnectCode)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid stored connectCode: %v\n", err)
+		fmt.Fprintf(stderr, "invalid stored connectCode: %v\n", err)
 		return 1
-	}
-	primary := uRelay
-	secondary := uLAN
-	if primary == "" {
-		primary = uLAN
-		secondary = ""
 	}
 	uri, err := e2e.FormatPairingURI(e2e.PairingURI{
 		RelayURL:    primary,
@@ -159,12 +197,12 @@ func runPairCLI(args []string) int {
 		LANURL:      secondary,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "format pairing URI: %v\n", err)
+		fmt.Fprintf(stderr, "format pairing URI: %v\n", err)
 		return 1
 	}
-	fmt.Println(uri)
+	fmt.Fprintln(stdout, uri)
 	if *rotate {
-		fmt.Fprintln(os.Stderr, "connectCode rotated; restart tea-hc daemon to apply to active connections.")
+		fmt.Fprintln(stderr, "connectCode rotated; restart tea-hc daemon to apply to active connections.")
 	}
 	return 0
 }

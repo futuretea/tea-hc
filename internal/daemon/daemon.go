@@ -291,21 +291,7 @@ func (d *Daemon) BridgeSocketPath() string { return d.bridge.SocketPath() }
 // StateSnapshot returns the daemon's current State.
 func (d *Daemon) StateSnapshot() State { return d.state }
 
-// Close stops all listeners, relay client, teabridge, and active client sessions.
-func (d *Daemon) Close() error {
-	if d.cancel != nil {
-		d.cancel()
-	}
-	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if d.localSrv != nil {
-		_ = d.localSrv.Shutdown(shutCtx)
-	}
-	if d.lanSrv != nil {
-		_ = d.lanSrv.Shutdown(shutCtx)
-	}
-	_ = d.bridge.Close()
-
+func (d *Daemon) closeAllClients() {
 	d.clientsMu.Lock()
 	all := make([]*clientSession, 0, len(d.clients))
 	for k, cs := range d.clients {
@@ -316,8 +302,31 @@ func (d *Daemon) Close() error {
 	for _, cs := range all {
 		cs.closeAll()
 	}
+}
+
+// Close stops all listeners, relay client, teabridge, and active client sessions.
+func (d *Daemon) Close() error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Close active client sessions first so direct WS peers get clean close frames
+	// before listener teardown and root context cancellation.
+	d.closeAllClients()
+
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if d.localSrv != nil {
+		_ = d.localSrv.Shutdown(shutCtx)
+	}
+	if d.lanSrv != nil {
+		_ = d.lanSrv.Shutdown(shutCtx)
+	}
+	_ = d.bridge.Close()
 
 	d.wg.Wait()
+	// Drain any straggler sessions accepted before listeners/relay stopped.
+	d.closeAllClients()
 	return nil
 }
 
