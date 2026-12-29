@@ -1,0 +1,165 @@
+# tea-guard v1 configuration for github.com/futuretea/tea-hc
+version: 1
+extends_defaults: true
+exclude:
+  - ".tea-guard/tests/**"
+  - "web/dist/**"
+  - "web/node_modules/**"
+
+governance:
+  on_empty_rule: error
+  on_stale_ignore: error
+  on_stale_override: warn
+  fixtures_dir: ".tea-guard/tests"
+
+size:
+  exclude_tests: true
+  warn_file_lines: 450
+  max_file_lines: 600
+  warn_func_lines: 60
+  max_func_lines: 80
+  warn_cyclomatic: 10
+  max_cyclomatic: 15
+
+docs:
+  paths:
+    - "README.md"
+
+structure:
+  paths: ["cmd/**", "internal/**", "web/src/**"]
+  forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
+  max_files_per_dir: 15
+  max_subdirs_per_dir: 8
+  max_depth: 4
+
+primitives:
+  - name: atomic-secret-persistence
+    entry: "internal/daemon/state.go"
+    scope: ["cmd/**/*.go", "internal/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bos\\.WriteFile\\s*\\("
+    message: "Do not call os.WriteFile directly in production code."
+    why: "Host and client secret state files must enforce 0600 permissions, symlink refusal, and atomic temp+rename."
+    hint: "Use daemon.AtomicWriteFileNoSymlink from internal/daemon/state.go."
+
+  - name: safe-markdown-render
+    entry: "web/src/lib/markdown.ts"
+    scope: ["web/src/**/*.{ts,tsx}"]
+    exclude: ["web/src/**/*.test.{ts,tsx}"]
+    forbid_imports:
+      - "markdown-it"
+    why: "All untrusted Markdown in the WebView must route through the XSS-hardened renderSafeMarkdown wrapper."
+    hint: "Use MarkdownContent (web/src/components/MarkdownContent.tsx) or renderSafeMarkdown (web/src/lib/markdown.ts)."
+
+  - name: mygo-ipc-boundary
+    entry: "web/src/transport/mygo.ts"
+    scope: ["web/src/**/*.{ts,tsx}"]
+    exclude: ["web/src/**/*.test.{ts,tsx}"]
+    forbid_pattern: "\\bwindow\\.mygo\\b"
+    message: "Do not access window.mygo directly outside web/src/transport/mygo.ts."
+    why: "React UI must stay decoupled behind TeaHcTransport so mobile H5/PWA can swap transports without touching components."
+    hint: "Depend on the TeaHcTransport interface from web/src/transport/types.ts."
+
+pattern:
+  rules:
+    - id: no-connect-code-in-webview
+      paths: ["web/src/**/*.{ts,tsx}"]
+      exclude: ["web/src/**/*.test.{ts,tsx}"]
+      regex: "\\bconnectCode\\b"
+      mask_comments_and_strings: true
+      message: "WebView code must never handle connectCode."
+      why: "Pairing secrets live strictly inside Go process memory and 0600 storage, never in WebView DTOs or localStorage."
+      hint: "Use PublicHostProfile without connectCode and pass pairing URIs directly to DesktopAPI.AddHostByURI."
+
+    - id: no-raw-inner-html-outside-markdown
+      paths: ["web/src/**/*.{ts,tsx}"]
+      exclude:
+        - "web/src/components/MarkdownContent.tsx"
+        - "web/src/**/*.test.{ts,tsx}"
+      regex: "\\bdangerouslySetInnerHTML\\b"
+      mask_comments_and_strings: true
+      message: "Do not use dangerouslySetInnerHTML outside web/src/components/MarkdownContent.tsx."
+      why: "Uncontrolled HTML injection in a privileged MyGo WebView enables XSS escalation into bound Go RPCs."
+      hint: "Render Markdown via MarkdownContent from web/src/components/MarkdownContent.tsx."
+
+    - id: no-html-markdown-enable
+      paths: ["web/src/**/*.{ts,tsx}"]
+      regex: "\\bhtml\\s*:\\s*true\\b"
+      mask_comments_and_strings: true
+      message: "Never enable raw HTML parsing (`html: true`) in MarkdownIt."
+      why: "Enabling raw HTML allows assistant or tool outputs to execute scripts inside the desktop WebView."
+      hint: "Keep MarkdownIt configured with `html: false`."
+
+graph:
+  no_cycles:
+    - granularity: dir
+  forbid_imports:
+    - name: daemon-no-hostclient-import
+      from: ["internal/daemon/**"]
+      except_from: ["internal/daemon/*_test.go"]
+      to: ["internal/hostclient/**"]
+      why: "The host daemon must remain independent of client-side connection and profile management."
+      hint: "Share wire DTOs in internal/proto and file helpers in internal/daemon/state.go."
+
+    - name: web-ui-no-transport-impl-import
+      from:
+        - "web/src/components/**"
+        - "web/src/state/**"
+      to:
+        - "web/src/transport/mygo.ts"
+        - "web/src/transport/demo.ts"
+      why: "Components and reducers must depend only on TeaHcTransport types, never concrete MyGo or demo transports."
+      hint: "Import interfaces from web/src/transport/types.ts."
+
+  layer_stacks:
+    - name: go-layers
+      scope: "{cmd,internal}/**"
+      exclude: ["**/*_test.go"]
+      layers:
+        - name: proto
+          paths: ["internal/proto/**"]
+          allow_same_layer: true
+        - name: adapters
+          paths:
+            - "internal/hcclient/**"
+            - "internal/teabridge/**"
+            - "internal/transcript/**"
+            - "internal/notify/**"
+          allow_same_layer: true
+          can_import: ["proto"]
+        - name: runtime
+          paths:
+            - "internal/daemon/**"
+            - "internal/hostclient/**"
+          allow_same_layer: true
+          can_import: ["proto", "adapters"]
+        - name: cmd
+          paths: ["cmd/**"]
+          allow_same_layer: true
+          can_import: ["proto", "adapters", "runtime"]
+
+    - name: web-layers
+      scope: "web/src/**"
+      exclude:
+        - "web/src/test-setup.ts"
+        - "web/src/**/*.test.{ts,tsx}"
+      layers:
+        - name: foundation
+          paths:
+            - "web/src/lib/**"
+            - "web/src/transport/**"
+          allow_same_layer: true
+        - name: state
+          paths: ["web/src/state/**"]
+          allow_same_layer: true
+          can_import: ["foundation"]
+        - name: components
+          paths: ["web/src/components/**"]
+          allow_same_layer: true
+          can_import: ["foundation", "state"]
+        - name: entry
+          paths:
+            - "web/src/App.tsx"
+            - "web/src/main.tsx"
+          allow_same_layer: true
+          can_import: ["foundation", "state", "components"]

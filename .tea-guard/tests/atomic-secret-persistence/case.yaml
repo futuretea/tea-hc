@@ -1,0 +1,4 @@
+rule: "pattern/atomic-secret-persistence"
+fail_expect:
+  - file: "internal/hostclient/bad_write.go"
+    line: 5

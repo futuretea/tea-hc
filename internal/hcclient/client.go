@@ -262,74 +262,76 @@ func (c *Client) openFramed(ctx context.Context) (net.Conn, *bufio.Reader, error
 	return conn, br, nil
 }
 
-// Subscribe opens a framed events.subscribe stream, continuously replenishing FrameCredit
-// and filtering out stale events whose seq <= snapshot.seq after missed snapshots.
-func (c *Client) Subscribe(ctx context.Context) ([]Terminal, uint64, <-chan EventNotification, func() error, error) {
+func (c *Client) openFramedRPC(ctx context.Context, method string, params any, out any) (net.Conn, *bufio.Reader, error) {
 	conn, br, err := c.openFramed(ctx)
 	if err != nil {
-		return nil, 0, nil, nil, err
+		return nil, nil, err
 	}
 	clearDeadline := applySetupDeadline(ctx, conn)
-
 	reqBytes, err := json.Marshal(rpcRequest{
 		JSONRPC: "2.0",
 		ID:      1,
-		Method:  "events.subscribe",
-		Params:  map[string]any{},
+		Method:  method,
+		Params:  params,
 	})
 	if err != nil {
 		clearDeadline()
 		_ = conn.Close()
-		return nil, 0, nil, nil, err
+		return nil, nil, err
 	}
 	if _, err := conn.Write(EncodeFrame(0, FrameData, reqBytes)); err != nil {
 		clearDeadline()
 		_ = conn.Close()
-		return nil, 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	if err := readFramedRPCResult(br, method, 1, out); err != nil {
+		clearDeadline()
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	clearDeadline()
+	return conn, br, nil
+}
 
-	var subRes struct {
-		Channel   uint32     `json:"channel"`
-		Seq       uint64     `json:"seq"`
-		Terminals []Terminal `json:"terminals"`
-	}
+func readFramedRPCResult(br *bufio.Reader, method string, wantID uint64, out any) error {
 	for {
 		f, err := ReadFrame(br)
 		if err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		if f.Channel != 0 || f.Type != FrameData {
 			continue
 		}
 		var resp rpcResponse
 		if err := json.Unmarshal(f.Payload, &resp); err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, 0, nil, nil, err
+			return err
 		}
-		if resp.ID != 1 {
+		if resp.ID != wantID {
 			continue
 		}
 		if resp.Error != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, 0, nil, nil, fmt.Errorf("hcclient: events.subscribe error: %s", resp.Error.Message)
+			return fmt.Errorf("hcclient: %s error: %s", method, resp.Error.Message)
 		}
-		if err := json.Unmarshal(resp.Result, &subRes); err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, 0, nil, nil, err
-		}
-		if subRes.Channel == 0 {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, 0, nil, nil, fmt.Errorf("hcclient: events.subscribe returned channel 0")
-		}
-		break
+		return json.Unmarshal(resp.Result, out)
 	}
-	clearDeadline()
+}
+
+// Subscribe opens a framed events.subscribe stream, continuously replenishing FrameCredit
+// and filtering out stale events whose seq <= snapshot.seq after missed snapshots.
+func (c *Client) Subscribe(ctx context.Context) ([]Terminal, uint64, <-chan EventNotification, func() error, error) {
+	var subRes struct {
+		Channel   uint32     `json:"channel"`
+		Seq       uint64     `json:"seq"`
+		Terminals []Terminal `json:"terminals"`
+	}
+	conn, br, err := c.openFramedRPC(ctx, "events.subscribe", map[string]any{}, &subRes)
+	if err != nil {
+		return nil, 0, nil, nil, err
+	}
+	if subRes.Channel == 0 {
+		_ = conn.Close()
+		return nil, 0, nil, nil, fmt.Errorf("hcclient: events.subscribe returned channel 0")
+	}
 
 	subCtx, cancel := context.WithCancel(ctx)
 	eventsCh := make(chan EventNotification, 64)
@@ -351,60 +353,76 @@ func (c *Client) Subscribe(ctx context.Context) ([]Terminal, uint64, <-chan Even
 		<-subCtx.Done()
 		_ = closeFn()
 	}()
-
-	go func() {
-		defer close(eventsCh)
-		defer closeFn()
-
-		minSeq := subRes.Seq
-		var lineBuf []byte
-		for {
-			f, err := ReadFrame(br)
-			if err != nil {
-				return
-			}
-			if f.Channel != subRes.Channel {
-				continue
-			}
-			if f.Type == FrameClose {
-				return
-			}
-			if f.Type != FrameData {
-				continue
-			}
-			if len(f.Payload) > 0 {
-				wmu.Lock()
-				_, werr := conn.Write(EncodeFrame(subRes.Channel, FrameCredit, EncodeCredit(uint32(len(f.Payload)))))
-				wmu.Unlock()
-				if werr != nil {
-					return
-				}
-			}
-			lineBuf = append(lineBuf, f.Payload...)
-			for {
-				idx := bytes.IndexByte(lineBuf, '\n')
-				if idx < 0 {
-					break
-				}
-				rawLine := bytes.TrimSpace(lineBuf[:idx])
-				lineBuf = lineBuf[idx+1:]
-				if len(rawLine) == 0 {
-					continue
-				}
-				ev, ok := parseSubscribeNotification(rawLine, &minSeq)
-				if !ok {
-					continue
-				}
-				select {
-				case eventsCh <- ev:
-				case <-subCtx.Done():
-					return
-				}
-			}
-		}
-	}()
+	go pumpSubscribeFrames(subCtx, conn, br, &wmu, subRes.Channel, subRes.Seq, eventsCh, closeFn)
 
 	return subRes.Terminals, subRes.Seq, eventsCh, closeFn, nil
+}
+
+func pumpSubscribeFrames(
+	subCtx context.Context,
+	conn net.Conn,
+	br *bufio.Reader,
+	wmu *sync.Mutex,
+	channel uint32,
+	initialSeq uint64,
+	eventsCh chan<- EventNotification,
+	closeFn func() error,
+) {
+	defer close(eventsCh)
+	defer closeFn()
+
+	minSeq := initialSeq
+	var lineBuf []byte
+	for {
+		f, err := ReadFrame(br)
+		if err != nil {
+			return
+		}
+		if f.Channel != channel {
+			continue
+		}
+		if f.Type == FrameClose {
+			return
+		}
+		if f.Type != FrameData {
+			continue
+		}
+		if len(f.Payload) > 0 {
+			wmu.Lock()
+			_, werr := conn.Write(EncodeFrame(channel, FrameCredit, EncodeCredit(uint32(len(f.Payload)))))
+			wmu.Unlock()
+			if werr != nil {
+				return
+			}
+		}
+		lineBuf = append(lineBuf, f.Payload...)
+		if !drainSubscribeLines(subCtx, &lineBuf, &minSeq, eventsCh) {
+			return
+		}
+	}
+}
+
+func drainSubscribeLines(subCtx context.Context, lineBuf *[]byte, minSeq *uint64, eventsCh chan<- EventNotification) bool {
+	for {
+		idx := bytes.IndexByte(*lineBuf, '\n')
+		if idx < 0 {
+			return true
+		}
+		rawLine := bytes.TrimSpace((*lineBuf)[:idx])
+		*lineBuf = (*lineBuf)[idx+1:]
+		if len(rawLine) == 0 {
+			continue
+		}
+		ev, ok := parseSubscribeNotification(rawLine, minSeq)
+		if !ok {
+			continue
+		}
+		select {
+		case eventsCh <- ev:
+		case <-subCtx.Done():
+			return false
+		}
+	}
 }
 
 func parseSubscribeNotification(raw []byte, minSeq *uint64) (EventNotification, bool) {
@@ -419,224 +437,52 @@ func parseSubscribeNotification(raw []byte, minSeq *uint64) (EventNotification, 
 	case "heartbeat":
 		return EventNotification{}, false
 	case "missed":
-		var p struct {
-			Seq       uint64     `json:"seq"`
-			Terminals []Terminal `json:"terminals"`
-		}
-		if err := json.Unmarshal(msg.Params, &p); err != nil {
-			return EventNotification{}, false
-		}
-		if p.Seq > *minSeq {
-			*minSeq = p.Seq
-		}
-		return EventNotification{
-			Kind:      "missed",
-			Seq:       p.Seq,
-			Terminals: p.Terminals,
-			Raw:       append([]byte(nil), msg.Params...),
-		}, true
+		return parseMissedNotification(msg.Params, minSeq)
 	case "event":
-		var p struct {
-			Kind     string    `json:"kind"`
-			Seq      uint64    `json:"seq"`
-			Terminal *Terminal `json:"terminal,omitempty"`
-		}
-		if err := json.Unmarshal(msg.Params, &p); err != nil {
-			return EventNotification{}, false
-		}
-		if p.Seq > 0 && p.Seq <= *minSeq {
-			return EventNotification{}, false
-		}
-		if p.Seq > *minSeq {
-			*minSeq = p.Seq
-		}
-		return EventNotification{
-			Kind:     p.Kind,
-			Seq:      p.Seq,
-			Terminal: p.Terminal,
-			Raw:      append([]byte(nil), msg.Params...),
-		}, true
+		return parseEventNotification(msg.Params, minSeq)
 	default:
 		return EventNotification{}, false
 	}
 }
 
-// PTYStream represents an interactive framed terminal.attach session with continuous CREDIT replenishment.
-type PTYStream struct {
-	conn      net.Conn
-	channel   uint32
-	dataCh    chan []byte
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wmu       sync.Mutex
-	closeOnce sync.Once
+func parseMissedNotification(params json.RawMessage, minSeq *uint64) (EventNotification, bool) {
+	var p struct {
+		Seq       uint64     `json:"seq"`
+		Terminals []Terminal `json:"terminals"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return EventNotification{}, false
+	}
+	if p.Seq > *minSeq {
+		*minSeq = p.Seq
+	}
+	return EventNotification{
+		Kind:      "missed",
+		Seq:       p.Seq,
+		Terminals: p.Terminals,
+		Raw:       append([]byte(nil), params...),
+	}, true
 }
 
-// Attach attaches interactively to an hc terminal and starts streaming live ANSI output.
-func (c *Client) Attach(ctx context.Context, address string, cols, rows uint16, history int) (*PTYStream, Terminal, error) {
-	conn, br, err := c.openFramed(ctx)
-	if err != nil {
-		return nil, Terminal{}, err
+func parseEventNotification(params json.RawMessage, minSeq *uint64) (EventNotification, bool) {
+	var p struct {
+		Kind     string    `json:"kind"`
+		Seq      uint64    `json:"seq"`
+		Terminal *Terminal `json:"terminal,omitempty"`
 	}
-	clearDeadline := applySetupDeadline(ctx, conn)
-	if cols == 0 {
-		cols = 80
+	if err := json.Unmarshal(params, &p); err != nil {
+		return EventNotification{}, false
 	}
-	if rows == 0 {
-		rows = 24
+	if p.Seq > 0 && p.Seq <= *minSeq {
+		return EventNotification{}, false
 	}
-	reqBytes, err := json.Marshal(rpcRequest{
-		JSONRPC: "2.0",
-		ID:      1,
-		Method:  "terminal.attach",
-		Params: map[string]any{
-			"terminal": address,
-			"cols":     cols,
-			"rows":     rows,
-			"history":  history,
-			"observe":  false,
-		},
-	})
-	if err != nil {
-		clearDeadline()
-		_ = conn.Close()
-		return nil, Terminal{}, err
+	if p.Seq > *minSeq {
+		*minSeq = p.Seq
 	}
-	if _, err := conn.Write(EncodeFrame(0, FrameData, reqBytes)); err != nil {
-		clearDeadline()
-		_ = conn.Close()
-		return nil, Terminal{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-
-	var attachRes struct {
-		Channel  uint32   `json:"channel"`
-		Terminal Terminal `json:"terminal"`
-	}
-	for {
-		f, err := ReadFrame(br)
-		if err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, Terminal{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
-		if f.Channel != 0 || f.Type != FrameData {
-			continue
-		}
-		var resp rpcResponse
-		if err := json.Unmarshal(f.Payload, &resp); err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, Terminal{}, err
-		}
-		if resp.ID != 1 {
-			continue
-		}
-		if resp.Error != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, Terminal{}, fmt.Errorf("hcclient: terminal.attach error: %s", resp.Error.Message)
-		}
-		if err := json.Unmarshal(resp.Result, &attachRes); err != nil {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, Terminal{}, err
-		}
-		if attachRes.Channel == 0 {
-			clearDeadline()
-			_ = conn.Close()
-			return nil, Terminal{}, fmt.Errorf("hcclient: terminal.attach returned channel 0")
-		}
-		break
-	}
-	clearDeadline()
-
-	pctx, cancel := context.WithCancel(ctx)
-	stream := &PTYStream{
-		conn:    conn,
-		channel: attachRes.Channel,
-		dataCh:  make(chan []byte, 128),
-		ctx:     pctx,
-		cancel:  cancel,
-	}
-
-	go func() {
-		<-pctx.Done()
-		_ = stream.Close()
-	}()
-
-	go func() {
-		defer close(stream.dataCh)
-		defer stream.Close()
-		for {
-			f, err := ReadFrame(br)
-			if err != nil {
-				return
-			}
-			if f.Channel != stream.channel {
-				continue
-			}
-			if f.Type == FrameClose {
-				return
-			}
-			if f.Type != FrameData {
-				continue
-			}
-			if len(f.Payload) > 0 {
-				// Replenish byte credit immediately so hc never stalls at its 256 KiB window.
-				stream.wmu.Lock()
-				_, werr := stream.conn.Write(EncodeFrame(stream.channel, FrameCredit, EncodeCredit(uint32(len(f.Payload)))))
-				stream.wmu.Unlock()
-				if werr != nil {
-					return
-				}
-				select {
-				case stream.dataCh <- f.Payload:
-				case <-pctx.Done():
-					return
-				}
-			}
-		}
-	}()
-
-	return stream, attachRes.Terminal, nil
-}
-
-// Data returns the incoming ANSI byte stream channel.
-func (p *PTYStream) Data() <-chan []byte {
-	return p.dataCh
-}
-
-// WriteInput sends raw terminal keystroke bytes to hc.
-func (p *PTYStream) WriteInput(data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	_, err := p.conn.Write(EncodeFrame(p.channel, FrameData, data))
-	return err
-}
-
-// Resize sends a FrameResize (cols, rows as u16 LE) to hc.
-func (p *PTYStream) Resize(cols, rows uint16) error {
-	if cols == 0 || rows == 0 {
-		return nil
-	}
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	_, err := p.conn.Write(EncodeFrame(p.channel, FrameResize, EncodeResize(cols, rows)))
-	return err
-}
-
-// Close sends FrameClose and closes the underlying hc socket.
-func (p *PTYStream) Close() error {
-	var closeErr error
-	p.closeOnce.Do(func() {
-		p.cancel()
-		p.wmu.Lock()
-		_, _ = p.conn.Write(EncodeFrame(p.channel, FrameClose, nil))
-		p.wmu.Unlock()
-		closeErr = p.conn.Close()
-	})
-	return closeErr
+	return EventNotification{
+		Kind:     p.Kind,
+		Seq:      p.Seq,
+		Terminal: p.Terminal,
+		Raw:      append([]byte(nil), params...),
+	}, true
 }

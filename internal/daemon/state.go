@@ -36,69 +36,83 @@ func DefaultStatePath() string {
 // and atomically writes data with perm via temp file + fsync + rename.
 func AtomicWriteFileNoSymlink(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if info, err := os.Lstat(dir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return ErrSymlinkRefused
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return err
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return err
-		}
-	} else {
+	if err := ensurePrivateDir(dir); err != nil {
 		return err
 	}
-
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return ErrSymlinkRefused
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := rejectSymlinkTarget(path); err != nil {
 		return err
 	}
-
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	tmpName, err := writeTempFile(dir, data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
+	if err := rejectSymlinkTarget(path); err != nil {
+		_ = os.Remove(tmpName)
 		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	// Re-check right before rename to close simple TOCTOU symlink swaps.
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return ErrSymlinkRefused
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
-	cleanup = false
 	return nil
+}
+
+func ensurePrivateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return ErrSymlinkRefused
+		}
+		return os.Chmod(dir, 0o700)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+func rejectSymlinkTarget(path string) error {
+	info, err := os.Lstat(path)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return ErrSymlinkRefused
+		}
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func writeTempFile(dir string, data []byte, perm os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	return tmpName, nil
 }
 
 // ReadFileNoSymlink reads a regular file while refusing symlinks.

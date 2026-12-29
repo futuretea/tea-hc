@@ -4,9 +4,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-
-	"github.com/futuretea/tea-hc/internal/teabridge"
 )
+
+// ModelInfo describes a Tea/Pi model entry shared across teabridge and proto DTOs.
+type ModelInfo struct {
+	Provider  string `json:"provider"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Reasoning bool   `json:"reasoning,omitempty"`
+}
 
 const (
 	PTYSubData   byte = 0
@@ -50,7 +56,7 @@ type SessionItem struct {
 	SessionFile         string               `json:"sessionFile,omitempty"`
 	SessionName         string               `json:"sessionName,omitempty"`
 	LeafID              string               `json:"leafId,omitempty"`
-	Model               *teabridge.ModelInfo `json:"model,omitempty"`
+	Model               *ModelInfo        `json:"model,omitempty"`
 	ThinkingLevel       string               `json:"thinkingLevel,omitempty"`
 	PendingInteractions []json.RawMessage    `json:"pendingInteractions,omitempty"`
 }

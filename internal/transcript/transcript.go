@@ -64,19 +64,39 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 	if strings.TrimSpace(sessionFile) == "" {
 		return Page{}, nil
 	}
-	if limit <= 0 {
-		limit = defaultPageLimit
-	}
-	if limit > maxPageLimit {
-		limit = maxPageLimit
+	limit = clampPageLimit(limit)
+
+	byID, lastID, err := scanSessionEntries(sessionFile)
+	if err != nil || lastID == "" {
+		return Page{}, err
 	}
 
+	activeLeaf := resolveActiveLeaf(byID, leafID, lastID)
+	if activeLeaf == "" {
+		return Page{}, nil
+	}
+
+	branch := traceActiveBranch(byID, activeLeaf)
+	return sliceBranchPage(branch, activeLeaf, beforeCursor, limit), nil
+}
+
+func clampPageLimit(limit int) int {
+	if limit <= 0 {
+		return defaultPageLimit
+	}
+	if limit > maxPageLimit {
+		return maxPageLimit
+	}
+	return limit
+}
+
+func scanSessionEntries(sessionFile string) (map[string]rawSessionEntry, string, error) {
 	f, err := os.Open(sessionFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return Page{}, nil
+			return nil, "", nil
 		}
-		return Page{}, err
+		return nil, "", err
 	}
 	defer f.Close()
 
@@ -92,7 +112,6 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 		}
 		var rec rawSessionEntry
 		if err := json.Unmarshal(line, &rec); err != nil {
-			// Tolerate an incomplete trailing JSONL line while Pi is mid-write.
 			continue
 		}
 		if rec.Type == "session" || rec.ID == "" {
@@ -102,18 +121,20 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 		lastID = rec.ID
 	}
 	if err := sc.Err(); err != nil {
-		return Page{}, err
+		return nil, "", err
 	}
+	return byID, lastID, nil
+}
 
+func resolveActiveLeaf(byID map[string]rawSessionEntry, leafID, lastID string) string {
 	activeLeaf := strings.TrimSpace(leafID)
 	if activeLeaf == "" || !hasEntry(byID, activeLeaf) {
-		activeLeaf = lastID
+		return lastID
 	}
-	if activeLeaf == "" {
-		return Page{}, nil
-	}
+	return activeLeaf
+}
 
-	// Walk parentId backward with cycle protection to reconstruct only the active branch.
+func traceActiveBranch(byID map[string]rawSessionEntry, activeLeaf string) []Entry {
 	var reverseChain []rawSessionEntry
 	visited := make(map[string]struct{}, 64)
 	cur := activeLeaf
@@ -133,14 +154,16 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 		cur = *rec.ParentID
 	}
 
-	// Reverse into chronological order and convert displayable entries.
 	branch := make([]Entry, 0, len(reverseChain))
 	for i := len(reverseChain) - 1; i >= 0; i-- {
 		if entry, ok := toDisplayEntry(reverseChain[i]); ok {
 			branch = append(branch, entry)
 		}
 	}
+	return branch
+}
 
+func sliceBranchPage(branch []Entry, activeLeaf, beforeCursor string, limit int) Page {
 	end := len(branch)
 	if cursor := strings.TrimSpace(beforeCursor); cursor != "" {
 		for i, e := range branch {
@@ -150,10 +173,7 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 			}
 		}
 	}
-	minStart := end - limit
-	if minStart < 0 {
-		minStart = 0
-	}
+	minStart := max(0, end-limit)
 	// Walk backward from end enforcing maxPageBytes so JSON responses stay well under E2E's 2 MiB frame limit.
 	start := end
 	usedBytes := 256
@@ -174,7 +194,7 @@ func ReadBranchPage(sessionFile, leafID, beforeCursor string, limit int) (Page, 
 	if len(slice) > 0 && page.HasMore {
 		page.NextCursor = slice[0].ID
 	}
-	return page, nil
+	return page
 }
 
 func estimateEntryBytes(e Entry) int {

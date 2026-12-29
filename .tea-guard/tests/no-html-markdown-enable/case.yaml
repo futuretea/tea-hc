@@ -1,0 +1,4 @@
+rule: "pattern/no-html-markdown-enable"
+fail_expect:
+  - file: "web/src/lib/bad-md.ts"
+    line: 1

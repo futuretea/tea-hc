@@ -1,0 +1,4 @@
+rule: "graph/forbid/safe-markdown-render"
+fail_expect:
+  - file: "web/src/components/BadMd.tsx"
+    line: 1

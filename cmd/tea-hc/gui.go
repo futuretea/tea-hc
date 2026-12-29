@@ -112,58 +112,63 @@ func (a *DesktopAPI) startClient(p hostclient.HostProfile) {
 	a.clients[p.ID] = c
 	a.mu.Unlock()
 
-	go func() {
-		for ev := range c.Events() {
-			be := BridgeEvent{
-				HostID:   ev.HostID,
-				Event:    ev.Event,
-				Seq:      ev.Seq,
-				DataJSON: string(ev.Data),
-			}
-			a.subsMu.Lock()
-			for sub := range a.subs {
-				select {
-				case sub <- be:
-				default:
-				}
-			}
-			a.subsMu.Unlock()
-		}
-	}()
+	go a.forwardClientEvents(c)
+	go a.forwardClientPTY(c)
+}
 
-	go func() {
-		for chunk := range c.PTYChunks() {
-			k := ptyKey{hostID: chunk.HostID, chanID: chunk.TermChannelID}
-			a.subsMu.Lock()
-			ch := a.ptySubs[k]
-			if ch == nil {
-				// Buffer initial PTY frames arriving before OpenPTY registers a.ptySubs[k],
-				// skipping trailing close-only frames from recently detached channels and
-				// evicting the oldest pending key if > 16 keys accumulate.
-				_, exists := a.ptyEarly[k]
-				if exists || !(chunk.Closed && len(chunk.Data) == 0) {
-					if !exists {
-						if len(a.ptyEarly) >= 16 && len(a.ptyEarlyOrder) > 0 {
-							oldest := a.ptyEarlyOrder[0]
-							a.ptyEarlyOrder = a.ptyEarlyOrder[1:]
-							delete(a.ptyEarly, oldest)
-						}
-						a.ptyEarlyOrder = append(a.ptyEarlyOrder, k)
-					}
-					if len(a.ptyEarly[k]) < 128 {
-						a.ptyEarly[k] = append(a.ptyEarly[k], chunk)
-					}
-				}
-			}
-			a.subsMu.Unlock()
-			if ch != nil {
-				select {
-				case ch <- chunk:
-				default:
-				}
+func (a *DesktopAPI) forwardClientEvents(c *hostclient.Client) {
+	for ev := range c.Events() {
+		be := BridgeEvent{
+			HostID:   ev.HostID,
+			Event:    ev.Event,
+			Seq:      ev.Seq,
+			DataJSON: string(ev.Data),
+		}
+		a.subsMu.Lock()
+		for sub := range a.subs {
+			select {
+			case sub <- be:
+			default:
 			}
 		}
-	}()
+		a.subsMu.Unlock()
+	}
+}
+
+func (a *DesktopAPI) forwardClientPTY(c *hostclient.Client) {
+	for chunk := range c.PTYChunks() {
+		k := ptyKey{hostID: chunk.HostID, chanID: chunk.TermChannelID}
+		a.subsMu.Lock()
+		ch := a.ptySubs[k]
+		if ch == nil {
+			a.bufferEarlyPTYLocked(k, chunk)
+		}
+		a.subsMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- chunk:
+			default:
+			}
+		}
+	}
+}
+
+func (a *DesktopAPI) bufferEarlyPTYLocked(k ptyKey, chunk hostclient.PTYChunk) {
+	_, exists := a.ptyEarly[k]
+	if !exists && chunk.Closed && len(chunk.Data) == 0 {
+		return
+	}
+	if !exists {
+		if len(a.ptyEarly) >= 16 && len(a.ptyEarlyOrder) > 0 {
+			oldest := a.ptyEarlyOrder[0]
+			a.ptyEarlyOrder = a.ptyEarlyOrder[1:]
+			delete(a.ptyEarly, oldest)
+		}
+		a.ptyEarlyOrder = append(a.ptyEarlyOrder, k)
+	}
+	if len(a.ptyEarly[k]) < 128 {
+		a.ptyEarly[k] = append(a.ptyEarly[k], chunk)
+	}
 }
 
 func (a *DesktopAPI) closeAll() {

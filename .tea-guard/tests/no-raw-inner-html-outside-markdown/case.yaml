@@ -1,0 +1,4 @@
+rule: "pattern/no-raw-inner-html-outside-markdown"
+fail_expect:
+  - file: "web/src/components/BadHtml.tsx"
+    line: 2

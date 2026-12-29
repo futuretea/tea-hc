@@ -1,0 +1,4 @@
+rule: "graph/forbid/daemon-no-hostclient-import"
+fail_expect:
+  - file: "internal/daemon/bad_hc.go"
+    line: 3

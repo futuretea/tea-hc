@@ -1,0 +1,4 @@
+rule: "pattern/mygo-ipc-boundary"
+fail_expect:
+  - file: "web/src/components/BadIpc.tsx"
+    line: 2

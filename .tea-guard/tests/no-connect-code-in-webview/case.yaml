@@ -1,0 +1,4 @@
+rule: "pattern/no-connect-code-in-webview"
+fail_expect:
+  - file: "web/src/components/BadSecret.tsx"
+    line: 2

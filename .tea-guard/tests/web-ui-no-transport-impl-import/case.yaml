@@ -1,0 +1,4 @@
+rule: "graph/forbid/web-ui-no-transport-impl-import"
+fail_expect:
+  - file: "web/src/components/BadTransport.tsx"
+    line: 1

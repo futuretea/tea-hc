@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/futuretea/tea-hc/internal/proto"
 )
 
 const (
@@ -27,13 +29,8 @@ var (
 	ErrSymlinkRefused  = errors.New("teabridge: refusing symlink socket path")
 )
 
-// ModelInfo describes a Tea/Pi model entry.
-type ModelInfo struct {
-	Provider  string `json:"provider"`
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Reasoning bool   `json:"reasoning,omitempty"`
-}
+// ModelInfo aliases proto.ModelInfo so internal/proto remains a zero-dependency leaf.
+type ModelInfo = proto.ModelInfo
 
 // HelloMessage is the initial NDJSON announcement sent by tea's hc-bridge extension.
 type HelloMessage struct {
@@ -269,22 +266,35 @@ func (s *Server) handleConn(ctx context.Context, conn *net.UnixConn) {
 	if err != nil || peerUID != s.myUID {
 		return
 	}
+	sc, hello, ok := readHello(conn)
+	if !ok {
+		return
+	}
+	tc := s.registerTeaConn(conn, hello)
+	defer s.unregisterTeaConn(tc)
+	s.readTeaLoop(ctx, sc, tc)
+}
 
+func readHello(conn *net.UnixConn) (*bufio.Scanner, HelloMessage, bool) {
 	_ = conn.SetReadDeadline(time.Now().Add(helloReadTimeout))
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), maxBridgeLineBytes)
 	if !sc.Scan() {
-		return
+		return nil, HelloMessage{}, false
 	}
 	_ = conn.SetReadDeadline(time.Time{})
+
 	var hello HelloMessage
 	if err := json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &hello); err != nil {
-		return
+		return nil, HelloMessage{}, false
 	}
 	if hello.Type != "hello" || hello.Protocol != 1 || (hello.HCTerminalID == "" && hello.SessionID == "") {
-		return
+		return nil, HelloMessage{}, false
 	}
+	return sc, hello, true
+}
 
+func (s *Server) registerTeaConn(conn *net.UnixConn, hello HelloMessage) *teaConn {
 	key := "tea:" + hello.SessionID
 	if tid := strings.TrimSpace(hello.HCTerminalID); tid != "" {
 		key = "hc:" + tid
@@ -323,62 +333,70 @@ func (s *Server) handleConn(ctx context.Context, conn *net.UnixConn) {
 		_ = old.conn.Close()
 		old.failAllPending()
 	}
-
 	if s.opts.OnBind != nil {
 		s.opts.OnBind(tc.snapshot())
 	}
+	return tc
+}
 
-	defer func() {
-		tc.failAllPending()
-		removed := false
-		s.mu.Lock()
-		if cur, ok := s.sessions[key]; ok && cur.id == tc.id {
-			delete(s.sessions, key)
-			removed = true
-		}
-		s.mu.Unlock()
-		if removed && s.opts.OnUnbind != nil {
-			s.opts.OnUnbind(key)
-		}
-	}()
+func (s *Server) unregisterTeaConn(tc *teaConn) {
+	tc.failAllPending()
+	removed := false
+	s.mu.Lock()
+	if cur, ok := s.sessions[tc.key]; ok && cur.id == tc.id {
+		delete(s.sessions, tc.key)
+		removed = true
+	}
+	s.mu.Unlock()
+	if removed && s.opts.OnUnbind != nil {
+		s.opts.OnUnbind(tc.key)
+	}
+}
 
+func (s *Server) readTeaLoop(ctx context.Context, sc *bufio.Scanner, tc *teaConn) {
 	for sc.Scan() {
 		if ctx.Err() != nil {
 			return
 		}
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var env struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-		}
-		if err := json.Unmarshal(line, &env); err != nil || env.Type == "" {
-			continue
-		}
-		if (env.Type == "cmd_result" || env.Type == "models_list") && env.ID != "" {
-			tc.pendMu.Lock()
-			ch, ok := tc.pending[env.ID]
-			if ok {
-				delete(tc.pending, env.ID)
-			}
-			tc.pendMu.Unlock()
-			if ok {
-				ch <- append([]byte(nil), line...)
-				close(ch)
-			}
-			continue
-		}
+		s.handleTeaLine(tc, bytes.TrimSpace(sc.Bytes()))
+	}
+}
 
-		s.applyEventToSnapshot(tc, env.Type, line)
-		if s.opts.OnEvent != nil {
-			s.opts.OnEvent(Event{
-				Key:     key,
-				Type:    env.Type,
-				Payload: append([]byte(nil), line...),
-			})
-		}
+func (s *Server) handleTeaLine(tc *teaConn, line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	var env struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}
+	if err := json.Unmarshal(line, &env); err != nil || env.Type == "" {
+		return
+	}
+	if (env.Type == "cmd_result" || env.Type == "models_list") && env.ID != "" {
+		deliverPendingReply(tc, env.ID, line)
+		return
+	}
+	s.applyEventToSnapshot(tc, env.Type, line)
+	if s.opts.OnEvent != nil {
+		s.opts.OnEvent(Event{
+			Key:     tc.key,
+			Type:    env.Type,
+			Payload: append([]byte(nil), line...),
+		})
+	}
+}
+
+func deliverPendingReply(tc *teaConn, id string, line []byte) {
+	tc.pendMu.Lock()
+	ch, ok := tc.pending[id]
+	if ok {
+		delete(tc.pending, id)
+	}
+	tc.pendMu.Unlock()
+	if ok {
+		ch <- append([]byte(nil), line...)
+		close(ch)
 	}
 }
 
@@ -387,80 +405,103 @@ func (s *Server) applyEventToSnapshot(tc *teaConn, typ string, raw []byte) {
 	defer tc.snapMu.Unlock()
 	switch typ {
 	case "session_meta":
-		var m struct {
-			SessionID     string     `json:"sessionId"`
-			SessionFile   string     `json:"sessionFile"`
-			SessionName   string     `json:"sessionName"`
-			Cwd           string     `json:"cwd"`
-			LeafID        string     `json:"leafId"`
-			Model         *ModelInfo `json:"model"`
-			ThinkingLevel string     `json:"thinkingLevel"`
-		}
-		if json.Unmarshal(raw, &m) == nil {
-			if m.SessionID != "" {
-				tc.snap.SessionID = m.SessionID
-			}
-			if m.SessionFile != "" {
-				tc.snap.SessionFile = m.SessionFile
-			}
-			tc.snap.SessionName = m.SessionName
-			if m.Cwd != "" {
-				tc.snap.Cwd = m.Cwd
-			}
-			if m.LeafID != "" {
-				tc.snap.LeafID = m.LeafID
-			}
-			if m.Model != nil {
-				tc.snap.Model = m.Model
-			}
-			if m.ThinkingLevel != "" {
-				tc.snap.ThinkingLevel = m.ThinkingLevel
-			}
-		}
+		applySessionMeta(&tc.snap, raw)
 	case "agent_state":
-		var st struct {
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(raw, &st) == nil && st.Status != "" {
-			tc.snap.Status = st.Status
-		}
+		applyAgentState(&tc.snap, raw)
 	case "turn_settled":
-		var ts struct {
-			LeafID string `json:"leafId"`
-		}
-		if json.Unmarshal(raw, &ts) == nil && ts.LeafID != "" {
-			tc.snap.LeafID = ts.LeafID
-		}
-		tc.snap.Status = "idle"
+		applyTurnSettled(&tc.snap, raw)
 	case "interaction_open":
-		var ioMsg struct {
-			Request json.RawMessage `json:"request"`
-		}
-		if json.Unmarshal(raw, &ioMsg) == nil && len(ioMsg.Request) > 0 {
-			reqID := extractRequestID(ioMsg.Request)
-			filtered := tc.snap.PendingInteractions[:0]
-			for _, existing := range tc.snap.PendingInteractions {
-				if reqID == "" || extractRequestID(existing) != reqID {
-					filtered = append(filtered, existing)
-				}
-			}
-			tc.snap.PendingInteractions = append(filtered, append([]byte(nil), ioMsg.Request...))
-			tc.snap.Status = "blocked"
-		}
+		applyInteractionOpen(&tc.snap, raw)
 	case "interaction_closed":
-		var icMsg struct {
-			RequestID string `json:"requestId"`
-		}
-		if json.Unmarshal(raw, &icMsg) == nil && icMsg.RequestID != "" {
-			filtered := tc.snap.PendingInteractions[:0]
-			for _, existing := range tc.snap.PendingInteractions {
-				if extractRequestID(existing) != icMsg.RequestID {
-					filtered = append(filtered, existing)
-				}
-			}
-			tc.snap.PendingInteractions = filtered
+		applyInteractionClosed(&tc.snap, raw)
+	}
+}
+
+func applySessionMeta(snap *SessionSnapshot, raw []byte) {
+	var m struct {
+		SessionID     string     `json:"sessionId"`
+		SessionFile   string     `json:"sessionFile"`
+		SessionName   string     `json:"sessionName"`
+		Cwd           string     `json:"cwd"`
+		LeafID        string     `json:"leafId"`
+		Model         *ModelInfo `json:"model"`
+		ThinkingLevel string     `json:"thinkingLevel"`
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	if m.SessionID != "" {
+		snap.SessionID = m.SessionID
+	}
+	if m.SessionFile != "" {
+		snap.SessionFile = m.SessionFile
+	}
+	snap.SessionName = m.SessionName
+	if m.Cwd != "" {
+		snap.Cwd = m.Cwd
+	}
+	if m.LeafID != "" {
+		snap.LeafID = m.LeafID
+	}
+	if m.Model != nil {
+		snap.Model = m.Model
+	}
+	if m.ThinkingLevel != "" {
+		snap.ThinkingLevel = m.ThinkingLevel
+	}
+}
+
+func applyAgentState(snap *SessionSnapshot, raw []byte) {
+	var st struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(raw, &st) == nil && st.Status != "" {
+		snap.Status = st.Status
+	}
+}
+
+func applyTurnSettled(snap *SessionSnapshot, raw []byte) {
+	var ts struct {
+		LeafID string `json:"leafId"`
+	}
+	if json.Unmarshal(raw, &ts) == nil && ts.LeafID != "" {
+		snap.LeafID = ts.LeafID
+	}
+	snap.Status = "idle"
+}
+
+func applyInteractionOpen(snap *SessionSnapshot, raw []byte) {
+	var ioMsg struct {
+		Request json.RawMessage `json:"request"`
+	}
+	if json.Unmarshal(raw, &ioMsg) != nil || len(ioMsg.Request) == 0 {
+		return
+	}
+	reqID := extractRequestID(ioMsg.Request)
+	filtered := snap.PendingInteractions[:0]
+	for _, existing := range snap.PendingInteractions {
+		if reqID == "" || extractRequestID(existing) != reqID {
+			filtered = append(filtered, existing)
 		}
 	}
+	snap.PendingInteractions = append(filtered, append([]byte(nil), ioMsg.Request...))
+	snap.Status = "blocked"
+}
+
+func applyInteractionClosed(snap *SessionSnapshot, raw []byte) {
+	var icMsg struct {
+		RequestID string `json:"requestId"`
+	}
+	if json.Unmarshal(raw, &icMsg) != nil || icMsg.RequestID == "" {
+		return
+	}
+	filtered := snap.PendingInteractions[:0]
+	for _, existing := range snap.PendingInteractions {
+		if extractRequestID(existing) != icMsg.RequestID {
+			filtered = append(filtered, existing)
+		}
+	}
+	snap.PendingInteractions = filtered
 }
 
 func extractRequestID(raw json.RawMessage) string {
