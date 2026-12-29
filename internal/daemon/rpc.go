@@ -1,0 +1,328 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/futuretea/tea-hc/internal/hcclient"
+	"github.com/futuretea/tea-hc/internal/proto"
+	"github.com/futuretea/tea-hc/internal/transcript"
+	"github.com/futuretea/tea-relay/pkg/e2e"
+)
+
+const maxPTYChunkSize = 32 * 1024
+
+func (d *Daemon) handleRPC(cs *clientSession, req proto.Envelope) {
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	defer cancel()
+
+	res, postSend, rpcErr := d.dispatchRPC(ctx, cs, req.Method, req.Params)
+	resp := proto.Envelope{
+		Type: "res",
+		ID:   req.ID,
+	}
+	if rpcErr != nil {
+		resp.Error = rpcErr
+	} else {
+		raw, _ := json.Marshal(res)
+		resp.Result = raw
+	}
+	if err := cs.sendJSON(d.ctx, resp); err != nil {
+		if errors.Is(err, e2e.ErrFrameTooLarge) {
+			_ = cs.sendJSON(d.ctx, proto.Envelope{
+				Type: "res",
+				ID:   req.ID,
+				Error: &proto.RPCError{
+					Code:    "response_too_large",
+					Message: "response exceeded E2E frame size limit",
+				},
+			})
+		}
+		if postSend != nil {
+			postSend(false)
+		}
+		return
+	}
+	if postSend != nil {
+		postSend(true)
+	}
+}
+
+func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method string, params json.RawMessage) (any, func(ok bool), *proto.RPCError) {
+	switch method {
+	case "host.info":
+		items := d.buildSessionsSnapshot()
+		teaCount := 0
+		for _, it := range items {
+			if it.TeaBound {
+				teaCount++
+			}
+		}
+		return proto.HostInfo{
+			HostID:        d.state.HostID,
+			Hostname:      d.hostname,
+			HCConnected:   d.hcOnline.Load(),
+			TeaCount:      teaCount,
+			TerminalCount: len(items),
+			Version:       daemonVersion,
+		}, nil, nil
+
+	case "sessions.list":
+		return map[string]any{"sessions": d.buildSessionsSnapshot()}, nil, nil
+
+	case "session.create":
+		var p proto.SessionCreateParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
+		}
+		kind := strings.TrimSpace(p.Kind)
+		if kind == "" {
+			kind = "tea"
+		}
+		if kind != "tea" && kind != "shell" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "kind must be tea or shell"}
+		}
+		runParams := hcclient.RunParams{
+			Cwd:      strings.TrimSpace(p.Cwd),
+			NoParent: true,
+			Keep:     true,
+		}
+		if kind == "tea" {
+			runParams.Argv = []string{d.opts.TeaBinary}
+			runParams.Env = map[string]string{
+				"TEA_HC_BRIDGE_SOCK": d.bridge.SocketPath(),
+			}
+		}
+		term, err := d.hc.RunTerminal(ctx, runParams)
+		if err != nil {
+			return nil, nil, &proto.RPCError{Code: "hc_error", Message: err.Error()}
+		}
+		d.projMu.Lock()
+		d.terminals[term.Address] = term
+		d.projMu.Unlock()
+		item := d.buildSingleSession("hc:" + term.Address)
+		if item != nil {
+			d.broadcastEvent("session.upsert", item)
+		}
+		return map[string]any{"session": item, "terminal": term}, nil, nil
+
+	case "session.kill":
+		var p proto.SessionIDParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId required"}
+		}
+		addr := strings.TrimPrefix(p.SessionID, "hc:")
+		if !strings.HasPrefix(p.SessionID, "hc:") {
+			return nil, nil, &proto.RPCError{Code: "unsupported", Message: "cannot kill standalone tea session via hc"}
+		}
+		if err := d.hc.KillTerminal(ctx, addr); err != nil {
+			return nil, nil, &proto.RPCError{Code: "hc_error", Message: err.Error()}
+		}
+		return map[string]any{"ok": true}, nil, nil
+
+	case "session.history":
+		var p proto.SessionHistoryParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId required"}
+		}
+		snap, ok := d.bridge.Get(p.SessionID)
+		if !ok {
+			return transcript.Page{Entries: []transcript.Entry{}}, nil, nil
+		}
+		page, err := transcript.ReadBranchPage(snap.SessionFile, snap.LeafID, p.BeforeCursor, p.Limit)
+		if err != nil {
+			return nil, nil, &proto.RPCError{Code: "transcript_error", Message: err.Error()}
+		}
+		return page, nil, nil
+
+	case "session.prompt":
+		var p proto.SessionPromptParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || strings.TrimSpace(p.Text) == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId and text required"}
+		}
+		cmd := map[string]any{
+			"type": "prompt",
+			"text": p.Text,
+			"origin": map[string]any{
+				"channel": "tea-hc",
+				"account": d.state.HostID,
+				"chatId":  p.SessionID,
+			},
+		}
+		if p.DeliverAs == "steer" || p.DeliverAs == "followUp" {
+			cmd["deliverAs"] = p.DeliverAs
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, cmd)
+		return res, nil, err
+
+	case "session.abort":
+		var p proto.SessionIDParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId required"}
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{"type": "abort"})
+		return res, nil, err
+
+	case "session.models":
+		var p proto.SessionIDParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId required"}
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{"type": "list_models"})
+		return res, nil, err
+
+	case "session.set_model":
+		var p proto.SetModelParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.Provider == "" || p.ModelID == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId, provider, modelId required"}
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{
+			"type":     "set_model",
+			"provider": p.Provider,
+			"modelId":  p.ModelID,
+		})
+		return res, nil, err
+
+	case "session.set_thinking":
+		var p proto.SetThinkingParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.Level == "" {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId and level required"}
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{
+			"type":  "set_thinking",
+			"level": p.Level,
+		})
+		return res, nil, err
+
+	case "interaction.respond":
+		var p proto.InteractionRespondParams
+		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.RequestID == "" || len(p.Response) == 0 {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId, requestId, response required"}
+		}
+		res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{
+			"type":      "interaction_respond",
+			"requestId": p.RequestID,
+			"response":  p.Response,
+		})
+		return res, nil, err
+
+	case "terminal.attach":
+		var p proto.TerminalAttachParams
+		if err := json.Unmarshal(params, &p); err != nil || !strings.HasPrefix(p.SessionID, "hc:") {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "hc sessionId required"}
+		}
+		addr := strings.TrimPrefix(p.SessionID, "hc:")
+		pty, term, err := d.hc.Attach(d.ctx, addr, p.Cols, p.Rows, p.History)
+		if err != nil {
+			return nil, nil, &proto.RPCError{Code: "hc_error", Message: err.Error()}
+		}
+		cs.mu.Lock()
+		if cs.closed {
+			cs.mu.Unlock()
+			_ = pty.Close()
+			return nil, nil, &proto.RPCError{Code: "closed", Message: "client closed"}
+		}
+		cs.nextPTY++
+		chanID := cs.nextPTY
+		cs.ptys[chanID] = pty
+		cs.mu.Unlock()
+
+		// Gate PTY frame forwarding until after the terminal.attach JSON response is sent,
+		// so the client always receives termChannelId before any initial screen output.
+		readyCh := make(chan bool, 1)
+		go func() {
+			defer func() {
+				cs.mu.Lock()
+				delete(cs.ptys, chanID)
+				cs.mu.Unlock()
+				_ = pty.Close()
+			}()
+
+			select {
+			case ok := <-readyCh:
+				if !ok {
+					return
+				}
+			case <-d.ctx.Done():
+				return
+			}
+
+			defer func() {
+				_ = cs.sendEncrypted(d.ctx, e2e.FrameKindPTY, proto.EncodePTYFrame(chanID, proto.PTYSubClose, nil))
+			}()
+
+			for chunk := range pty.Data() {
+				for offset := 0; offset < len(chunk); offset += maxPTYChunkSize {
+					end := offset + maxPTYChunkSize
+					if end > len(chunk) {
+						end = len(chunk)
+					}
+					if err := cs.sendEncrypted(d.ctx, e2e.FrameKindPTY, proto.EncodePTYFrame(chanID, proto.PTYSubData, chunk[offset:end])); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		return proto.TerminalAttachResult{
+			TermChannelID: chanID,
+			Cols:          term.Cols,
+			Rows:          term.Rows,
+		}, func(ok bool) { readyCh <- ok }, nil
+
+	case "terminal.resize":
+		var p proto.TerminalResizeParams
+		if err := json.Unmarshal(params, &p); err != nil || p.TermChannelID == 0 {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "termChannelId required"}
+		}
+		cs.mu.Lock()
+		pty := cs.ptys[p.TermChannelID]
+		cs.mu.Unlock()
+		if pty == nil {
+			return nil, nil, &proto.RPCError{Code: "not_found", Message: "pty channel not attached"}
+		}
+		if err := pty.Resize(p.Cols, p.Rows); err != nil {
+			return nil, nil, &proto.RPCError{Code: "hc_error", Message: err.Error()}
+		}
+		return map[string]any{"ok": true}, nil, nil
+
+	case "terminal.detach":
+		var p proto.TerminalDetachParams
+		if err := json.Unmarshal(params, &p); err != nil || p.TermChannelID == 0 {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "termChannelId required"}
+		}
+		cs.mu.Lock()
+		pty := cs.ptys[p.TermChannelID]
+		delete(cs.ptys, p.TermChannelID)
+		cs.mu.Unlock()
+		if pty != nil {
+			_ = pty.Close()
+		}
+		return map[string]any{"ok": true}, nil, nil
+
+	default:
+		return nil, nil, &proto.RPCError{Code: "method_not_found", Message: "unknown method " + method}
+	}
+}
+
+func (d *Daemon) forwardTeaCommand(ctx context.Context, sessionID string, cmd map[string]any) (any, *proto.RPCError) {
+	raw, err := d.bridge.SendCommand(ctx, sessionID, cmd)
+	if err != nil {
+		return nil, &proto.RPCError{Code: "tea_unavailable", Message: err.Error()}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, &proto.RPCError{Code: "tea_error", Message: err.Error()}
+	}
+	if okVal, exists := parsed["ok"]; exists && okVal == false {
+		msg, _ := parsed["error"].(string)
+		if msg == "" {
+			msg = "tea command failed"
+		}
+		return nil, &proto.RPCError{Code: "tea_rejected", Message: msg}
+	}
+	return parsed, nil
+}
