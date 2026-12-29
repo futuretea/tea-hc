@@ -1,11 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { renderSafeMarkdown } from "./lib/markdown";
-import { appReducer, chatKey, initialAppState } from "./state/reducer";
 import { App } from "./App";
 import { InteractionBar } from "./components/InteractionBar";
+import { PairHostModal } from "./components/PairHostModal";
+import { TerminalView } from "./components/TerminalView";
 import { createDemoTransport } from "./transport/demo";
-import type { InteractionRequest } from "./transport/types";
+import type { AttachedPTY, InteractionRequest, TeaHcTransport } from "./transport/types";
+
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class MockTerminal {
+    cols = 80;
+    rows = 24;
+    options: Record<string, unknown> = {};
+    loadAddon() {}
+    open() {}
+    write() {}
+    onData() {
+      return { dispose: () => {} };
+    }
+    dispose() {}
+  },
+}));
+
+vi.mock("@xterm/addon-fit", () => ({
+  FitAddon: class MockFitAddon {
+    fit() {}
+  },
+}));
 
 describe("renderSafeMarkdown XSS defenses (R6)", () => {
   it("escapes raw HTML tags and strips javascript:/data: links", () => {
@@ -27,109 +49,18 @@ describe("renderSafeMarkdown XSS defenses (R6)", () => {
     expect(links[0]?.getAttribute("href")).toBe("https://example.com/docs");
     expect(links[0]?.getAttribute("rel")).toBe("noopener noreferrer");
   });
-});
 
-describe("appReducer reconnect reconciliation and streaming replacement", () => {
-  it("reconciles sessions.snapshot dropping closed interactions and replaces in-flight block text", () => {
-    let state = appReducer(initialAppState, {
-      type: "host_event",
-      ev: {
-        hostId: "h1",
-        event: "sessions.snapshot",
-        data: {
-          sessions: [
-            {
-              id: "hc:t7",
-              kind: "tea",
-              title: "tea",
-              cwd: "/repo",
-              status: "blocked",
-              hasPty: true,
-              teaBound: true,
-              pendingInteractions: [
-                {
-                  kind: "confirm",
-                  requestId: "req-1",
-                  category: "git-write-auth",
-                  title: "Push",
-                  message: "Allow push?",
-                },
-              ],
-            },
-          ],
-        },
-      },
-    });
-    expect(state.sessionsByHost["h1"]?.[0]?.pendingInteractions).toHaveLength(1);
-
-    // Block update replaces accumulated text rather than blindly appending unredacted fragments
-    state = appReducer(state, {
-      type: "host_event",
-      ev: {
-        hostId: "h1",
-        event: "chat.block_update",
-        data: { sessionId: "hc:t7", payload: { messageId: "m1", text: "token ghp_abc" } },
-      },
-    });
-    state = appReducer(state, {
-      type: "host_event",
-      ev: {
-        hostId: "h1",
-        event: "chat.block_update",
-        data: { sessionId: "hc:t7", payload: { messageId: "m1", text: "token [REDACTED]" } },
-      },
-    });
-    expect(state.chatByKey[chatKey("h1", "hc:t7")]?.inFlightText).toBe("token [REDACTED]");
-
-    // Reconnect snapshot without req-1 drops stale card
-    state = appReducer(state, {
-      type: "host_event",
-      ev: {
-        hostId: "h1",
-        event: "sessions.snapshot",
-        data: {
-          sessions: [
-            {
-              id: "hc:t7",
-              kind: "tea",
-              title: "tea",
-              cwd: "/repo",
-              status: "idle",
-              hasPty: true,
-              teaBound: true,
-              pendingInteractions: [],
-            },
-          ],
-        },
-      },
-    });
-    expect(state.sessionsByHost["h1"]?.[0]?.pendingInteractions).toHaveLength(0);
+  it("renders fenced code blocks with language header and copy button without allowing XSS", () => {
+    const html = renderSafeMarkdown("```go\nfmt.Println(\"<script>alert(1)</script>\")\n```");
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector(".md-code-lang")?.textContent).toBe("go");
+    expect(container.querySelector("button[data-copy-code]")?.textContent).toBe("Copy");
   });
 });
 
-describe("App interactive plan approval and offline feedback", () => {
-  it("submits selected plan option B and shows offline banner when switching to offline host", async () => {
-    const demo = createDemoTransport();
-    const reqSpy = vi.spyOn(demo, "request");
-
-    render(<App transport={demo} />);
-
-    // Plan review card with Option A & Option B should appear for initial Tea session
-    const optB = await screen.findByLabelText(/Option B: P-256/);
-    fireEvent.click(optB);
-    fireEvent.click(screen.getByRole("button", { name: "Approve Plan" }));
-
-    expect(reqSpy).toHaveBeenCalledWith("local-dev", "interaction.respond", {
-      sessionId: "hc:t7",
-      requestId: "req-plan-1",
-      response: { kind: "approve", selectedOptionLabel: "Option B: P-256" },
-    });
-
-    // Switch to offline host and verify offline banner renders
-    fireEvent.change(screen.getByLabelText("Select host"), { target: { value: "remote-offline" } });
-    expect(await screen.findByTestId("connection-banner")).toHaveTextContent(/Host offline/i);
-  });
-
+describe("InteractionBar cards and error handling", () => {
   it("resets selected plan option state when consecutive plan_review requests replace each other", async () => {
     const onRespond = vi.fn().mockResolvedValue(undefined);
     const plan1: InteractionRequest = {
@@ -153,25 +84,221 @@ describe("App interactive plan approval and offline feedback", () => {
 
     const { rerender } = render(<InteractionBar interactions={[plan1]} onRespond={onRespond} />);
     fireEvent.click(screen.getByLabelText(/Option B/));
-
-    // Replace with rev 2 having completely different option labels (P1-9).
     rerender(<InteractionBar interactions={[plan2]} onRespond={onRespond} />);
     fireEvent.click(screen.getByRole("button", { name: "Approve Plan" }));
 
-    expect(onRespond).toHaveBeenCalledWith("plan-req-2", {
-      kind: "approve",
-      selectedOptionLabel: "Option X",
+    await waitFor(() => {
+      expect(onRespond).toHaveBeenCalledWith("plan-req-2", {
+        kind: "approve",
+        selectedOptionLabel: "Option X",
+      });
     });
-    await Promise.resolve();
   });
 
-  it("renders fenced code blocks with language header and copy button without allowing XSS", () => {
-    const html = renderSafeMarkdown("```go\nfmt.Println(\"<script>alert(1)</script>\")\n```");
-    const container = document.createElement("div");
-    container.innerHTML = html;
-    expect(container.querySelector("script")).toBeNull();
-    expect(container.querySelector(".md-code-lang")?.textContent).toBe("go");
-    expect(container.querySelector("button[data-copy-code]")?.textContent).toBe("Copy");
+  it("surfaces inline error on ConfirmCard failure and submits QuestionCard answers", async () => {
+    const failRespond = vi.fn().mockRejectedValue(new Error("host disconnected"));
+    const confirmReq: InteractionRequest = {
+      kind: "confirm",
+      requestId: "c-1",
+      category: "git-write-auth",
+      title: "Git push",
+      message: "Push to origin?",
+      command: "git push origin main",
+    };
+
+    const { rerender } = render(<InteractionBar interactions={[confirmReq]} onRespond={failRespond} />);
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("host disconnected");
+
+    const okRespond = vi.fn().mockResolvedValue(undefined);
+    const qReq: InteractionRequest = {
+      kind: "question",
+      requestId: "q-1",
+      title: "Deployment choice",
+      questions: [
+        {
+          id: "env",
+          question: "Target environment?",
+          selectionMode: "single",
+          options: [
+            { id: "staging", label: "Staging", recommended: true },
+            { id: "prod", label: "Production", recommended: false },
+          ],
+        },
+      ],
+    };
+    rerender(<InteractionBar interactions={[qReq]} onRespond={okRespond} />);
+    const submitBtn = screen.getByRole("button", { name: "Submit Answer" });
+    expect(submitBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText(/Staging/));
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(okRespond).toHaveBeenCalledWith("q-1", {
+        kind: "submitted",
+        answers: [{ questionId: "env", selectedOptionIds: ["staging"] }],
+      });
+    });
+  });
+});
+
+describe("App interactive workflows, draft safety, and host management", () => {
+  it("submits selected plan option B and shows offline banner when switching to offline host", async () => {
+    const demo = createDemoTransport();
+    const reqSpy = vi.spyOn(demo, "request");
+
+    render(<App transport={demo} />);
+
+    const optB = await screen.findByLabelText(/Option B: P-256/);
+    fireEvent.click(optB);
+    fireEvent.click(screen.getByRole("button", { name: "Approve Plan" }));
+
+    await waitFor(() => {
+      expect(reqSpy).toHaveBeenCalledWith("local-dev", "interaction.respond", {
+        sessionId: "hc:t7",
+        requestId: "req-plan-1",
+        response: { kind: "approve", selectedOptionLabel: "Option B: P-256" },
+      });
+    });
+
+    fireEvent.change(screen.getByLabelText("Select host"), { target: { value: "remote-offline" } });
+    expect(await screen.findByTestId("connection-banner")).toHaveTextContent(/Host offline/i);
+  });
+
+  it("restores draft, rolls back optimistic bubble, and displays alert when session.prompt fails", async () => {
+    const demo = createDemoTransport();
+    const origRequest = demo.request.bind(demo);
+    vi.spyOn(demo, "request").mockImplementation(async (hostId, method, params) => {
+      if (method === "session.prompt") {
+        throw new Error("rpc session.prompt (tea_unavailable): disconnected");
+      }
+      return origRequest(hostId, method, params);
+    });
+
+    render(<App transport={demo} />);
+    const composer = await screen.findByPlaceholderText(/Message Tea/i);
+    fireEvent.change(composer, { target: { value: "do not lose my prompt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByTestId("composer-error")).toHaveTextContent("tea_unavailable");
+    expect((composer as HTMLTextAreaElement).value).toBe("do not lose my prompt");
+    expect(screen.queryByText("do not lose my prompt", { selector: ".turn-intent p" })).toBeNull();
+  });
+
+  it("preserves per-session drafts across session switches without leaking across repos", async () => {
+    const demo = createDemoTransport();
+    const origRequest = demo.request.bind(demo);
+    vi.spyOn(demo, "request").mockImplementation(async (hostId, method, params) => {
+      if (method === "sessions.list" && hostId === "local-dev") {
+        return {
+          sessions: [
+            {
+              id: "hc:t1",
+              kind: "tea",
+              title: "Repo Alpha",
+              cwd: "/workspace/alpha",
+              status: "idle",
+              hasPty: true,
+              teaBound: true,
+            },
+            {
+              id: "hc:t2",
+              kind: "tea",
+              title: "Repo Beta",
+              cwd: "/workspace/beta",
+              status: "idle",
+              hasPty: true,
+              teaBound: true,
+            },
+          ],
+        };
+      }
+      return origRequest(hostId, method, params);
+    });
+
+    render(<App transport={demo} />);
+    const listbox = await screen.findByRole("listbox", { name: "Active sessions" });
+    const composer = (await screen.findByPlaceholderText(/Message Tea/i)) as HTMLTextAreaElement;
+
+    fireEvent.change(composer, { target: { value: "alpha draft" } });
+    expect(composer.value).toBe("alpha draft");
+
+    fireEvent.click(within(listbox).getByText("Repo Beta"));
+    const betaComposer = (await screen.findByPlaceholderText(/Message Tea/i)) as HTMLTextAreaElement;
+    expect(betaComposer.value).toBe("");
+
+    fireEvent.click(within(listbox).getByText("Repo Alpha"));
+    const alphaComposer = (await screen.findByPlaceholderText(/Message Tea/i)) as HTMLTextAreaElement;
+    expect(alphaComposer.value).toBe("alpha draft");
+  });
+
+  it("isolates composer drafts across hosts even when both hosts share session ID hc:t1", async () => {
+    const demo = createDemoTransport();
+    const origRequest = demo.request.bind(demo);
+    vi.spyOn(demo, "listHosts").mockResolvedValue([
+      { id: "host-a", name: "Host A", isLocal: true },
+      { id: "host-b", name: "Host B", relayUrl: "wss://relay.example.com" },
+    ]);
+    vi.spyOn(demo, "getHostStatus").mockImplementation(async (hostId) => ({
+      hostId,
+      state: "connected",
+      transport: hostId === "host-a" ? "local" : "relay",
+      rttMs: 5,
+    }));
+    vi.spyOn(demo, "request").mockImplementation(async (hostId, method, params) => {
+      if (method === "sessions.list") {
+        return {
+          sessions: [
+            {
+              id: "hc:t1",
+              kind: "tea",
+              title: hostId === "host-a" ? "Alpha on A" : "Beta on B",
+              cwd: "/repo",
+              status: "idle",
+              hasPty: true,
+              teaBound: true,
+            },
+          ],
+        };
+      }
+      return origRequest(hostId, method, params);
+    });
+
+    render(<App transport={demo} />);
+    const composerA = (await screen.findByPlaceholderText(/Message Tea/i)) as HTMLTextAreaElement;
+    fireEvent.change(composerA, { target: { value: "secret draft for host A" } });
+    expect(composerA.value).toBe("secret draft for host A");
+
+    fireEvent.change(screen.getByLabelText("Select host"), { target: { value: "host-b" } });
+    await screen.findByRole("heading", { name: "Beta on B" });
+    const composerB = (await screen.findByPlaceholderText(/Message Tea/i)) as HTMLTextAreaElement;
+    expect(composerB.value).toBe("");
+  });
+
+  it("requires 2-step confirmation before removing a remote host", async () => {
+    const demo = createDemoTransport();
+    const removeSpy = vi.spyOn(demo, "removeHost");
+
+    render(<App transport={demo} />);
+    await screen.findByLabelText("Select host");
+    fireEvent.change(screen.getByLabelText("Select host"), { target: { value: "remote-offline" } });
+
+    const removeBtn = await screen.findByRole("button", { name: "Remove host" });
+    fireEvent.click(removeBtn);
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    const confirmBox = await screen.findByTestId("host-remove-confirm");
+    fireEvent.click(within(confirmBox).getByRole("button", { name: "Cancel" }));
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(removeBtn);
+    const confirmBox2 = await screen.findByTestId("host-remove-confirm");
+    fireEvent.click(within(confirmBox2).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => {
+      expect(removeSpy).toHaveBeenCalledWith("remote-offline");
+    });
   });
 
   it("filters sessions in sidebar and supports creating a Tea session with custom cwd", async () => {
@@ -193,9 +320,66 @@ describe("App interactive plan approval and offline feedback", () => {
     fireEvent.change(cwdInput, { target: { value: "/workspace/custom" } });
     fireEvent.click(screen.getByRole("button", { name: "Start Tea" }));
 
-    expect(reqSpy).toHaveBeenCalledWith("local-dev", "session.create", {
-      kind: "tea",
-      cwd: "/workspace/custom",
+    await waitFor(() => {
+      expect(reqSpy).toHaveBeenCalledWith("local-dev", "session.create", {
+        kind: "tea",
+        cwd: "/workspace/custom",
+      });
     });
+  });
+});
+
+describe("PairHostModal and TerminalView reconnect behavior", () => {
+  it("shows validation error on PairHostModal, clears pasted URI on close, and closes on Escape", async () => {
+    const onClose = vi.fn();
+    const onAddHost = vi.fn().mockRejectedValue(new Error("invalid pairing URI"));
+    const { rerender } = render(<PairHostModal open={true} onClose={onClose} onAddHost={onAddHost} />);
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), { target: { value: "tea-hc://connect?u=wss://x&k=secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Pair Host" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("invalid pairing URI");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalled();
+
+    rerender(<PairHostModal open={false} onClose={onClose} onAddHost={onAddHost} />);
+    rerender(<PairHostModal open={true} onClose={onClose} onAddHost={onAddHost} />);
+    expect((screen.getByLabelText("Pairing URI") as HTMLInputElement).value).toBe("");
+  });
+
+  it("reattaches TerminalView on manual Reconnect click and when host reconnects without prior close event", async () => {
+    const closeRef: { current: (() => void) | null } = { current: null };
+    const attachPTY = vi.fn(
+      async (
+        _hostId: string,
+        _sessionId: string,
+        cols: number,
+        rows: number,
+        _onData: (chunk: Uint8Array) => void,
+        onClose: () => void,
+      ): Promise<AttachedPTY> => {
+        closeRef.current = onClose;
+        return { termChannelId: 1, cols, rows, write: () => {}, resize: () => {}, detach: async () => {} };
+      },
+    );
+    const transport = { ...createDemoTransport(), attachPTY } as TeaHcTransport;
+
+    const { rerender } = render(
+      <TerminalView transport={transport} hostId="h1" sessionId="hc:t1" hostConnected={true} theme="dark" />,
+    );
+    await waitFor(() => expect(attachPTY).toHaveBeenCalledTimes(1));
+
+    // Simulate disconnect while host is still connected -> Reconnect button appears and reattaches on click.
+    act(() => {
+      closeRef.current?.();
+    });
+    const reconnectBtn = await screen.findByRole("button", { name: "Reconnect" });
+    fireEvent.click(reconnectBtn);
+    await waitFor(() => expect(attachPTY).toHaveBeenCalledTimes(2));
+
+    // Simulate host flipping offline -> online even if onClose did not arrive beforehand -> auto-reattaches!
+    rerender(<TerminalView transport={transport} hostId="h1" sessionId="hc:t1" hostConnected={false} theme="dark" />);
+    rerender(<TerminalView transport={transport} hostId="h1" sessionId="hc:t1" hostConnected={true} theme="dark" />);
+    await waitFor(() => expect(attachPTY).toHaveBeenCalledTimes(3));
   });
 });

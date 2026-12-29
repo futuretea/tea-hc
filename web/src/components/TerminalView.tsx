@@ -8,6 +8,7 @@ interface TerminalViewProps {
   transport: TeaHcTransport;
   hostId: string;
   sessionId: string;
+  hostConnected: boolean;
   theme: "dark" | "light";
 }
 
@@ -93,6 +94,49 @@ function observeTerminalResize(
   };
 }
 
+function attachRemoteTerminal(
+  transport: TeaHcTransport,
+  hostId: string,
+  sessionId: string,
+  shortId: string,
+  term: Terminal,
+  isDisposed: () => boolean,
+  onAttached: (h: AttachedPTY | null) => void,
+  setBadge: (b: TelemetryBadge) => void,
+) {
+  const cols = Math.max(20, term.cols || 80);
+  const rows = Math.max(8, term.rows || 24);
+  setBadge({ text: `${shortId} ${cols}x${rows}`, state: "connecting" });
+  void transport
+    .attachPTY(
+      hostId,
+      sessionId,
+      cols,
+      rows,
+      (chunk) => {
+        if (!isDisposed()) term.write(chunk);
+      },
+      () => {
+        onAttached(null);
+        if (!isDisposed()) setBadge({ text: `${shortId} disconnected`, state: "closed" });
+      },
+    )
+    .then((handle) => {
+      if (isDisposed()) {
+        void handle.detach();
+        return;
+      }
+      onAttached(handle);
+      setBadge({ text: `${shortId} ${handle.cols}x${handle.rows}`, state: "live" });
+    })
+    .catch((err) => {
+      onAttached(null);
+      if (!isDisposed()) {
+        setBadge({ text: `Attach failed: ${err instanceof Error ? err.message : String(err)}`, state: "closed" });
+      }
+    });
+}
+
 function mountAttachedTerminal(
   el: HTMLDivElement,
   transport: TeaHcTransport,
@@ -116,38 +160,8 @@ function mountAttachedTerminal(
   let attached: AttachedPTY | null = null;
   let disposed = false;
   const shortId = sessionId.replace(/^hc:/, "");
-  const cols = Math.max(20, term.cols || 80);
-  const rows = Math.max(8, term.rows || 24);
-  setBadge({ text: `${shortId} ${cols}x${rows}`, state: "connecting" });
-
   const onDataDisp = term.onData((data) => attached?.write(data));
-  void transport
-    .attachPTY(
-      hostId,
-      sessionId,
-      cols,
-      rows,
-      (chunk) => {
-        if (!disposed) term.write(chunk);
-      },
-      () => {
-        if (!disposed) setBadge({ text: `${shortId} disconnected`, state: "closed" });
-      },
-    )
-    .then((handle) => {
-      if (disposed) {
-        void handle.detach();
-        return;
-      }
-      attached = handle;
-      setBadge({ text: `${shortId} ${handle.cols}x${handle.rows}`, state: "live" });
-    })
-    .catch((err) => {
-      if (!disposed) {
-        setBadge({ text: `Attach failed: ${err instanceof Error ? err.message : String(err)}`, state: "closed" });
-      }
-    });
-
+  attachRemoteTerminal(transport, hostId, sessionId, shortId, term, () => disposed, (h) => { attached = h; }, setBadge);
   const stopResize = observeTerminalResize(el, term, fitAddon, shortId, () => attached, () => disposed, setBadge);
 
   return {
@@ -162,12 +176,22 @@ function mountAttachedTerminal(
   };
 }
 
-export function TerminalView({ transport, hostId, sessionId, theme }: TerminalViewProps) {
+export function TerminalView({ transport, hostId, sessionId, hostConnected, theme }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const prevConnectedRef = useRef(hostConnected);
   const [badge, setBadge] = useState<TelemetryBadge>({ text: "Connecting...", state: "connecting" });
+  const [attachSeq, setAttachSeq] = useState(0);
+
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = hostConnected;
+    if (!wasConnected && hostConnected) {
+      setAttachSeq((n) => n + 1);
+    }
+  }, [hostConnected]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -178,19 +202,26 @@ export function TerminalView({ transport, hostId, sessionId, theme }: TerminalVi
       termRef.current = null;
       mounted.dispose();
     };
-  }, [transport, hostId, sessionId]);
+  }, [transport, hostId, sessionId, attachSeq]);
 
   useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = terminalTheme(theme);
-    }
+    if (termRef.current) termRef.current.options.theme = terminalTheme(theme);
   }, [theme]);
 
   return (
     <div className="terminal-pane" data-testid="terminal-pane">
       <div className="terminal-canvas" ref={containerRef} />
       <div className={`terminal-telemetry mono telemetry-${badge.state}`} aria-live="polite">
-        {badge.text}
+        <span>{badge.text}</span>
+        {badge.state === "closed" && hostConnected && (
+          <button
+            type="button"
+            className="terminal-reconnect-btn"
+            onClick={() => setAttachSeq((n) => n + 1)}
+          >
+            Reconnect
+          </button>
+        )}
       </div>
     </div>
   );

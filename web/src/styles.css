@@ -1530,7 +1530,10 @@ details[open] > summary .process-chevron {
   position: absolute;
   right: 14px;
   bottom: 10px;
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 9px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   background: var(--bg-surface);
@@ -1544,7 +1547,54 @@ details[open] > summary .process-chevron {
   border-color: var(--danger-border);
   background: var(--danger-soft);
   color: var(--danger);
+  pointer-events: auto;
   opacity: 1;
+}
+
+.terminal-reconnect-btn {
+  border: 1px solid var(--danger-border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.terminal-reconnect-btn:hover {
+  background: var(--bg-hover);
+}
+
+.composer-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.host-remove-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.host-remove-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* ==================== Shared Controls & Modal ==================== */

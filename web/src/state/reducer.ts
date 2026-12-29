@@ -48,6 +48,7 @@ export type AppAction =
   | { type: "host_event"; ev: HostEvent }
   | { type: "set_status"; status: HostStatus }
   | { type: "set_sessions"; hostId: string; sessions: SessionItem[] }
+  | { type: "remove_host"; hostId: string }
   | {
       type: "set_history";
       hostId: string;
@@ -58,7 +59,8 @@ export type AppAction =
       leafId?: string;
       prepend?: boolean;
     }
-  | { type: "append_local_user"; hostId: string; sessionId: string; text: string };
+  | { type: "append_local_user"; hostId: string; sessionId: string; text: string; entryId?: string }
+  | { type: "remove_local_user"; hostId: string; sessionId: string; entryId: string };
 
 function upsertSession(list: SessionItem[], next: SessionItem): SessionItem[] {
   const idx = list.findIndex((s) => s.id === next.id);
@@ -83,45 +85,95 @@ function updateChat(
   };
 }
 
+function reconcileIdleChats(
+  chatByKey: Record<string, SessionChatState>,
+  hostId: string,
+  sessions: SessionItem[],
+): Record<string, SessionChatState> {
+  let nextChats: Record<string, SessionChatState> | null = null;
+  for (const s of sessions) {
+    if (s.status !== "idle") continue;
+    const k = chatKey(hostId, s.id);
+    const prev = chatByKey[k];
+    if (!prev || (!prev.inFlightText && prev.liveTools.length === 0)) continue;
+    if (!nextChats) nextChats = { ...chatByKey };
+    nextChats[k] = { ...prev, inFlightText: "", inFlightMessageId: undefined, liveTools: [] };
+  }
+  return nextChats ?? chatByKey;
+}
+
+function removeHostState(state: AppState, hostId: string): AppState {
+  const statusByHost = { ...state.statusByHost };
+  delete statusByHost[hostId];
+  const sessionsByHost = { ...state.sessionsByHost };
+  delete sessionsByHost[hostId];
+  const prefix = `${hostId}::`;
+  const chatByKey: Record<string, SessionChatState> = {};
+  for (const [k, v] of Object.entries(state.chatByKey)) {
+    if (!k.startsWith(prefix)) chatByKey[k] = v;
+  }
+  return { statusByHost, sessionsByHost, chatByKey };
+}
+
+function prependUniqueEntries(older: TranscriptEntry[], existing: TranscriptEntry[]): TranscriptEntry[] {
+  const seen = new Set(existing.map((e) => e.id));
+  const uniqueOlder = older.filter((e) => !seen.has(e.id));
+  return [...uniqueOlder, ...existing];
+}
+
+function applySetHistory(
+  state: AppState,
+  action: Extract<AppAction, { type: "set_history" }>,
+): AppState {
+  return updateChat(state, action.hostId, action.sessionId, (prev) => ({
+    ...prev,
+    entries: action.prepend ? prependUniqueEntries(action.entries, prev.entries) : action.entries,
+    hasMore: action.hasMore,
+    nextCursor: action.nextCursor,
+    leafId: action.leafId ?? prev.leafId,
+    loaded: true,
+  }));
+}
+
+function applyAppendLocalUser(
+  state: AppState,
+  action: Extract<AppAction, { type: "append_local_user" }>,
+): AppState {
+  const entry: TranscriptEntry = {
+    id: action.entryId ?? `local-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    type: "message",
+    role: "user",
+    text: action.text,
+    timestamp: new Date().toISOString(),
+  };
+  return updateChat(state, action.hostId, action.sessionId, (prev) => ({
+    ...prev,
+    entries: [...prev.entries, entry],
+    liveTools: [],
+  }));
+}
+
 export function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case "set_status":
-      return {
-        ...state,
-        statusByHost: { ...state.statusByHost, [action.status.hostId]: action.status },
-      };
-
+      return { ...state, statusByHost: { ...state.statusByHost, [action.status.hostId]: action.status } };
     case "set_sessions":
       return {
         ...state,
         sessionsByHost: { ...state.sessionsByHost, [action.hostId]: action.sessions },
+        chatByKey: reconcileIdleChats(state.chatByKey, action.hostId, action.sessions),
       };
-
+    case "remove_host":
+      return removeHostState(state, action.hostId);
     case "set_history":
+      return applySetHistory(state, action);
+    case "append_local_user":
+      return applyAppendLocalUser(state, action);
+    case "remove_local_user":
       return updateChat(state, action.hostId, action.sessionId, (prev) => ({
         ...prev,
-        entries: action.prepend ? [...action.entries, ...prev.entries] : action.entries,
-        hasMore: action.hasMore,
-        nextCursor: action.nextCursor,
-        leafId: action.leafId ?? prev.leafId,
-        loaded: true,
+        entries: prev.entries.filter((e) => e.id !== action.entryId),
       }));
-
-    case "append_local_user": {
-      const entry: TranscriptEntry = {
-        id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-        type: "message",
-        role: "user",
-        text: action.text,
-        timestamp: new Date().toISOString(),
-      };
-      return updateChat(state, action.hostId, action.sessionId, (prev) => ({
-        ...prev,
-        entries: [...prev.entries, entry],
-        liveTools: [],
-      }));
-    }
-
     case "host_event":
       return applyHostEvent(state, action.ev);
   }
@@ -146,7 +198,11 @@ const onHostStatus: EventHandler = (state, _hostId, data) => {
 
 const onSessionsSnapshot: EventHandler = (state, hostId, data) => {
   const sessions = Array.isArray(data.sessions) ? (data.sessions as SessionItem[]) : [];
-  return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: sessions } };
+  return {
+    ...state,
+    sessionsByHost: { ...state.sessionsByHost, [hostId]: sessions },
+    chatByKey: reconcileIdleChats(state.chatByKey, hostId, sessions),
+  };
 };
 
 const onSessionUpsert: EventHandler = (state, hostId, data) => {
@@ -160,9 +216,13 @@ const onSessionRemoved: EventHandler = (state, hostId, data) => {
   const sid = typeof data.sessionId === "string" ? data.sessionId : "";
   if (!sid) return state;
   const cur = state.sessionsByHost[hostId] ?? [];
+  const k = chatKey(hostId, sid);
+  const nextChats = k in state.chatByKey ? { ...state.chatByKey } : state.chatByKey;
+  if (nextChats !== state.chatByKey) delete nextChats[k];
   return {
     ...state,
     sessionsByHost: { ...state.sessionsByHost, [hostId]: cur.filter((s) => s.id !== sid) },
+    chatByKey: nextChats,
   };
 };
 

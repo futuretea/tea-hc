@@ -74,12 +74,7 @@ function PairHostFields({
   );
 }
 
-export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) {
-  const [pairName, setPairName] = useState("");
-  const [pairURI, setPairURI] = useState("");
-  const [pairError, setPairError] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
+function useEscapeClose(open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -88,8 +83,21 @@ export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+}
 
-  if (!open) return null;
+function usePairHostForm(open: boolean, onClose: () => void, onAddHost: (name: string, uri: string) => Promise<void>) {
+  const [pairName, setPairName] = useState("");
+  const [pairURI, setPairURI] = useState("");
+  const [pairError, setPairError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setPairName("");
+      setPairURI("");
+      setPairError("");
+    }
+  }, [open]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -97,8 +105,6 @@ export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) 
     setSubmitting(true);
     try {
       await onAddHost(pairName, pairURI);
-      setPairName("");
-      setPairURI("");
       onClose();
     } catch (err) {
       setPairError(err instanceof Error ? err.message : String(err));
@@ -106,6 +112,14 @@ export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) 
       setSubmitting(false);
     }
   };
+
+  return { pairName, setPairName, pairURI, setPairURI, pairError, submitting, handleSubmit };
+}
+
+export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) {
+  useEscapeClose(open, onClose);
+  const form = usePairHostForm(open, onClose, onAddHost);
+  if (!open) return null;
 
   return (
     <div
@@ -117,21 +131,21 @@ export function PairHostModal({ open, onClose, onAddHost }: PairHostModalProps) 
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <form className="modal-card" onSubmit={handleSubmit}>
+      <form className="modal-card" onSubmit={form.handleSubmit}>
         <PairHostHeader onClose={onClose} />
         <PairHostFields
-          pairName={pairName}
-          pairURI={pairURI}
-          pairError={pairError}
-          onNameChange={setPairName}
-          onURIChange={setPairURI}
+          pairName={form.pairName}
+          pairURI={form.pairURI}
+          pairError={form.pairError}
+          onNameChange={form.setPairName}
+          onURIChange={form.setPairURI}
         />
         <div className="modal-actions">
           <button type="button" className="btn-ghost" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="btn-primary" disabled={submitting}>
-            {submitting ? "Pairing..." : "Pair Host"}
+          <button type="submit" className="btn-primary" disabled={form.submitting}>
+            {form.submitting ? "Pairing..." : "Pair Host"}
           </button>
         </div>
       </form>

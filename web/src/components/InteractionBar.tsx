@@ -8,6 +8,10 @@ interface InteractionBarProps {
   onRespond: (requestId: string, response: unknown) => Promise<void>;
 }
 
+function toErrText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function InteractionBar({ interactions, onRespond }: InteractionBarProps) {
   if (interactions.length === 0) return null;
   const active = interactions[0]!;
@@ -31,10 +35,14 @@ function ConfirmCard({
   onRespond: (requestId: string, response: unknown) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const submit = async (kind: "approved" | "denied") => {
     setBusy(true);
+    setError("");
     try {
       await onRespond(req.requestId, { kind });
+    } catch (err) {
+      setError(toErrText(err));
     } finally {
       setBusy(false);
     }
@@ -47,6 +55,7 @@ function ConfirmCard({
       </div>
       <p className="interaction-message">{req.message}</p>
       {req.command && <pre className="interaction-code mono">{req.command}</pre>}
+      {error && <p className="field-error" role="alert">{error}</p>}
       <div className="interaction-actions">
         <button type="button" className="btn-primary btn-sm" disabled={busy} onClick={() => void submit("approved")}>
           Approve
@@ -130,6 +139,40 @@ function PlanReviewActions({
   );
 }
 
+function PlanPreviewDetails({ content }: { content: string }) {
+  return (
+    <details className="plan-preview">
+      <summary className="plan-preview-summary">
+        <IconChevronRight size={13} className="process-chevron" />
+        <span>View plan document</span>
+      </summary>
+      <div className="plan-preview-body">
+        <MarkdownContent source={content} />
+      </div>
+    </details>
+  );
+}
+
+function useInteractionResponder(
+  requestId: string,
+  onRespond: (requestId: string, response: unknown) => Promise<void>,
+) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const send = async (payload: unknown) => {
+    setBusy(true);
+    setError("");
+    try {
+      await onRespond(requestId, payload);
+    } catch (err) {
+      setError(toErrText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, error, send };
+}
+
 function PlanReviewCard({
   req,
   onRespond,
@@ -140,15 +183,10 @@ function PlanReviewCard({
   const [selectedOption, setSelectedOption] = useState<string>(req.options?.[0]?.label ?? "");
   const [feedback, setFeedback] = useState("");
   const [revising, setRevising] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  const sendResponse = async (payload: unknown) => {
-    setBusy(true);
-    try {
-      await onRespond(req.requestId, payload);
-    } finally {
-      setBusy(false);
-    }
+  const { busy, error, send } = useInteractionResponder(req.requestId, onRespond);
+  const approvePayload = {
+    kind: "approve",
+    ...(req.options && selectedOption ? { selectedOptionLabel: selectedOption } : {}),
   };
 
   return (
@@ -158,25 +196,10 @@ function PlanReviewCard({
         <strong className="interaction-title">{req.title}</strong>
       </div>
       {req.summary && <p className="interaction-summary">{req.summary}</p>}
-      <details className="plan-preview">
-        <summary className="plan-preview-summary">
-          <IconChevronRight size={13} className="process-chevron" />
-          <span>View plan document</span>
-        </summary>
-        <div className="plan-preview-body">
-          <MarkdownContent source={req.content} />
-        </div>
-      </details>
-
+      <PlanPreviewDetails content={req.content} />
       {req.options && req.options.length > 0 && (
-        <PlanApproachFieldset
-          requestId={req.requestId}
-          options={req.options}
-          selectedOption={selectedOption}
-          onSelect={setSelectedOption}
-        />
+        <PlanApproachFieldset requestId={req.requestId} options={req.options} selectedOption={selectedOption} onSelect={setSelectedOption} />
       )}
-
       {revising && (
         <textarea
           className="text-input revision-textarea"
@@ -187,20 +210,15 @@ function PlanReviewCard({
           autoFocus
         />
       )}
-
+      {error && <p className="field-error" role="alert">{error}</p>}
       <PlanReviewActions
         busy={busy}
         revising={revising}
         canRevise={Boolean(feedback.trim())}
-        onApprove={() =>
-          void sendResponse({
-            kind: "approve",
-            ...(req.options && selectedOption ? { selectedOptionLabel: selectedOption } : {}),
-          })
-        }
+        onApprove={() => void send(approvePayload)}
         onStartRevise={() => setRevising(true)}
-        onSubmitRevise={() => void sendResponse({ kind: "revise", feedback: feedback.trim() })}
-        onClose={() => void sendResponse({ kind: "close" })}
+        onSubmitRevise={() => void send({ kind: "revise", feedback: feedback.trim() })}
+        onClose={() => void send({ kind: "close" })}
       />
     </div>
   );
@@ -261,6 +279,45 @@ function isQuestionAnswered(q: QuestionSpec, sel: string[], other: string): bool
   return total > 0 && (q.selectionMode === "multiple" || total === 1);
 }
 
+function nextSelectionForToggle(cur: string[], mode: QuestionSpec["selectionMode"], optId: string): string[] {
+  if (mode === "single") return [optId];
+  return cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId];
+}
+
+function buildQuestionAnswers(
+  questions: QuestionSpec[],
+  selectedByQ: Record<string, string[]>,
+  otherByQ: Record<string, string>,
+) {
+  return questions.map((q) => {
+    const otherText = (otherByQ[q.id] ?? "").trim();
+    return { questionId: q.id, selectedOptionIds: selectedByQ[q.id] ?? [], ...(otherText ? { otherText } : {}) };
+  });
+}
+
+function useQuestionFormState(questions: QuestionSpec[]) {
+  const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
+  const [otherByQ, setOtherByQ] = useState<Record<string, string>>({});
+
+  const toggleOption = (q: QuestionSpec, optId: string) => {
+    if (q.selectionMode === "single") setOtherByQ((o) => ({ ...o, [q.id]: "" }));
+    setSelectedByQ((prev) => ({
+      ...prev,
+      [q.id]: nextSelectionForToggle(prev[q.id] ?? [], q.selectionMode, optId),
+    }));
+  };
+
+  const updateOther = (q: QuestionSpec, value: string) => {
+    setOtherByQ((prev) => ({ ...prev, [q.id]: value }));
+    if (q.selectionMode === "single" && value.trim()) {
+      setSelectedByQ((prev) => ({ ...prev, [q.id]: [] }));
+    }
+  };
+
+  const canSubmit = questions.every((q) => isQuestionAnswered(q, selectedByQ[q.id] ?? [], otherByQ[q.id] ?? ""));
+  return { selectedByQ, otherByQ, toggleOption, updateOther, canSubmit };
+}
+
 function QuestionCard({
   req,
   onRespond,
@@ -268,35 +325,8 @@ function QuestionCard({
   req: Extract<InteractionRequest, { kind: "question" }>;
   onRespond: (requestId: string, response: unknown) => Promise<void>;
 }) {
-  const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
-  const [otherByQ, setOtherByQ] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-
-  const toggleOption = (q: QuestionSpec, optId: string) => {
-    setSelectedByQ((prev) => {
-      const cur = prev[q.id] ?? [];
-      if (q.selectionMode === "single") {
-        setOtherByQ((o) => ({ ...o, [q.id]: "" }));
-        return { ...prev, [q.id]: [optId] };
-      }
-      return { ...prev, [q.id]: cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId] };
-    });
-  };
-
-  const canSubmit = req.questions.every((q) => isQuestionAnswered(q, selectedByQ[q.id] ?? [], otherByQ[q.id] ?? ""));
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      const answers = req.questions.map((q) => {
-        const otherText = (otherByQ[q.id] ?? "").trim();
-        return { questionId: q.id, selectedOptionIds: selectedByQ[q.id] ?? [], ...(otherText ? { otherText } : {}) };
-      });
-      await onRespond(req.requestId, { kind: "submitted", answers });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const form = useQuestionFormState(req.questions);
+  const { busy, error, send } = useInteractionResponder(req.requestId, onRespond);
 
   return (
     <div className="interaction-card">
@@ -309,27 +339,23 @@ function QuestionCard({
           key={q.id}
           requestId={req.requestId}
           q={q}
-          selected={selectedByQ[q.id] ?? []}
-          other={otherByQ[q.id] ?? ""}
-          onToggle={(optId) => toggleOption(q, optId)}
-          onOtherChange={(v) => {
-            setOtherByQ((prev) => ({ ...prev, [q.id]: v }));
-            if (q.selectionMode === "single" && v.trim()) {
-              setSelectedByQ((prev) => ({ ...prev, [q.id]: [] }));
-            }
-          }}
+          selected={form.selectedByQ[q.id] ?? []}
+          other={form.otherByQ[q.id] ?? ""}
+          onToggle={(optId) => form.toggleOption(q, optId)}
+          onOtherChange={(v) => form.updateOther(q, v)}
         />
       ))}
+      {error && <p className="field-error" role="alert">{error}</p>}
       <div className="interaction-actions">
-        <button type="button" className="btn-primary btn-sm" disabled={busy || !canSubmit} onClick={() => void submit()}>
-          Submit Answer
-        </button>
         <button
           type="button"
-          className="btn-ghost btn-sm"
-          disabled={busy}
-          onClick={() => void onRespond(req.requestId, { kind: "cancelled" })}
+          className="btn-primary btn-sm"
+          disabled={busy || !form.canSubmit}
+          onClick={() => void send({ kind: "submitted", answers: buildQuestionAnswers(req.questions, form.selectedByQ, form.otherByQ) })}
         >
+          Submit Answer
+        </button>
+        <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void send({ kind: "cancelled" })}>
           Cancel
         </button>
       </div>

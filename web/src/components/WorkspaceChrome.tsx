@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { HostStatus, SessionItem } from "../transport/types";
 import { IconAlert, IconChat, IconFolder, IconMenu, IconPlus, IconTea, IconTerminal, IconTrash } from "./Icons";
 
@@ -54,6 +55,31 @@ function HeaderViewTabs({
   );
 }
 
+function ActiveSessionTitle({ activeSession, hostName }: { activeSession?: SessionItem; hostName: string }) {
+  if (!activeSession) {
+    return <span className="workspace-title-muted">{hostName || "tea-hc"}</span>;
+  }
+  return (
+    <>
+      <span className={`header-kind-icon ${activeSession.teaBound ? "is-tea" : "is-term"}`}>
+        {activeSession.teaBound ? <IconTea size={15} /> : <IconTerminal size={15} />}
+      </span>
+      <h1 className="workspace-title" title={activeSession.title}>
+        {activeSession.title}
+      </h1>
+      <span className={`session-status-badge status-badge-${activeSession.status}`}>
+        {activeSession.status}
+      </span>
+      {activeSession.cwd && (
+        <span className="cwd-chip mono" title={activeSession.cwd}>
+          <IconFolder size={12} />
+          <span>{activeSession.cwd}</span>
+        </span>
+      )}
+    </>
+  );
+}
+
 export function WorkspaceHeader({
   hostName,
   activeSession,
@@ -80,27 +106,7 @@ export function WorkspaceHeader({
         >
           <IconMenu size={16} />
         </button>
-        {activeSession ? (
-          <>
-            <span className={`header-kind-icon ${activeSession.teaBound ? "is-tea" : "is-term"}`}>
-              {activeSession.teaBound ? <IconTea size={15} /> : <IconTerminal size={15} />}
-            </span>
-            <h1 className="workspace-title" title={activeSession.title}>
-              {activeSession.title}
-            </h1>
-            <span className={`session-status-badge status-badge-${activeSession.status}`}>
-              {activeSession.status}
-            </span>
-            {activeSession.cwd && (
-              <span className="cwd-chip mono" title={activeSession.cwd}>
-                <IconFolder size={12} />
-                <span>{activeSession.cwd}</span>
-              </span>
-            )}
-          </>
-        ) : (
-          <span className="workspace-title-muted">{hostName || "tea-hc"}</span>
-        )}
+        <ActiveSessionTitle activeSession={activeSession} hostName={hostName} />
       </div>
 
       <div className="workspace-header-right">
@@ -123,6 +129,40 @@ export function WorkspaceHeader({
   );
 }
 
+function EmptyWorkspaceActions({
+  hostConnected,
+  busy,
+  onStart,
+  onOpenPairModal,
+}: {
+  hostConnected: boolean;
+  busy: boolean;
+  onStart: (kind: "tea" | "shell") => void;
+  onOpenPairModal: () => void;
+}) {
+  return (
+    <div className="empty-actions">
+      {hostConnected ? (
+        <>
+          <button type="button" className="btn-primary" disabled={busy} onClick={() => onStart("tea")}>
+            <IconPlus size={14} />
+            <span>New Tea Session</span>
+          </button>
+          <button type="button" className="btn-secondary" disabled={busy} onClick={() => onStart("shell")}>
+            <IconTerminal size={14} />
+            <span>New Shell</span>
+          </button>
+        </>
+      ) : (
+        <button type="button" className="btn-secondary" onClick={onOpenPairModal}>
+          <IconPlus size={14} />
+          <span>Pair Remote Host</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function EmptyWorkspace({
   hostConnected,
   onCreateSession,
@@ -132,6 +172,18 @@ export function EmptyWorkspace({
   onCreateSession: (kind: "tea" | "shell") => Promise<void>;
   onOpenPairModal: () => void;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const startSession = (kind: "tea" | "shell") => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    void onCreateSession(kind)
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(false));
+  };
+
   return (
     <div className="empty-workspace">
       <div className="empty-workspace-inner">
@@ -144,25 +196,8 @@ export function EmptyWorkspace({
             ? "Start a structured Tea agent session or open a raw Shell terminal on this host."
             : "Start tea-hc daemon on the host machine, or pair and switch to another host in the sidebar."}
         </p>
-        <div className="empty-actions">
-          {hostConnected ? (
-            <>
-              <button type="button" className="btn-primary" onClick={() => void onCreateSession("tea")}>
-                <IconPlus size={14} />
-                <span>New Tea Session</span>
-              </button>
-              <button type="button" className="btn-secondary" onClick={() => void onCreateSession("shell")}>
-                <IconTerminal size={14} />
-                <span>New Shell</span>
-              </button>
-            </>
-          ) : (
-            <button type="button" className="btn-secondary" onClick={onOpenPairModal}>
-              <IconPlus size={14} />
-              <span>Pair Remote Host</span>
-            </button>
-          )}
-        </div>
+        {error && <p className="field-error" role="alert">{error}</p>}
+        <EmptyWorkspaceActions hostConnected={hostConnected} busy={busy} onStart={startSession} onOpenPairModal={onOpenPairModal} />
       </div>
     </div>
   );
