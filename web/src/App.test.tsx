@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { renderSafeMarkdown } from "./lib/markdown";
 import { appReducer, chatKey, initialAppState } from "./state/reducer";
 import { App } from "./App";
@@ -163,5 +163,39 @@ describe("App interactive plan approval and offline feedback", () => {
       selectedOptionLabel: "Option X",
     });
     await Promise.resolve();
+  });
+
+  it("renders fenced code blocks with language header and copy button without allowing XSS", () => {
+    const html = renderSafeMarkdown("```go\nfmt.Println(\"<script>alert(1)</script>\")\n```");
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector(".md-code-lang")?.textContent).toBe("go");
+    expect(container.querySelector("button[data-copy-code]")?.textContent).toBe("Copy");
+  });
+
+  it("filters sessions in sidebar and supports creating a Tea session with custom cwd", async () => {
+    const demo = createDemoTransport();
+    const reqSpy = vi.spyOn(demo, "request");
+
+    render(<App transport={demo} />);
+    const listbox = await screen.findByRole("listbox", { name: "Active sessions" });
+    expect(within(listbox).getByText("tea-relay implementation")).toBeInTheDocument();
+
+    const filterInput = screen.getByLabelText("Filter sessions");
+    fireEvent.change(filterInput, { target: { value: "zsh" } });
+    expect(within(listbox).queryByText("tea-relay implementation")).toBeNull();
+    expect(within(listbox).getByText("zsh (/workspace/tea)")).toBeInTheDocument();
+
+    fireEvent.change(filterInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTitle("New Tea session"));
+    const cwdInput = screen.getByLabelText("Working directory");
+    fireEvent.change(cwdInput, { target: { value: "/workspace/custom" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start Tea" }));
+
+    expect(reqSpy).toHaveBeenCalledWith("local-dev", "session.create", {
+      kind: "tea",
+      cwd: "/workspace/custom",
+    });
   });
 });

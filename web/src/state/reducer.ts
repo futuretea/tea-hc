@@ -69,6 +69,20 @@ function upsertSession(list: SessionItem[], next: SessionItem): SessionItem[] {
   });
 }
 
+function updateChat(
+  state: AppState,
+  hostId: string,
+  sessionId: string,
+  updater: (prev: SessionChatState) => SessionChatState,
+): AppState {
+  const k = chatKey(hostId, sessionId);
+  const prev = state.chatByKey[k] ?? emptyChatState();
+  return {
+    ...state,
+    chatByKey: { ...state.chatByKey, [k]: updater(prev) },
+  };
+}
+
 export function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case "set_status":
@@ -83,29 +97,17 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         sessionsByHost: { ...state.sessionsByHost, [action.hostId]: action.sessions },
       };
 
-    case "set_history": {
-      const k = chatKey(action.hostId, action.sessionId);
-      const prev = state.chatByKey[k] ?? emptyChatState();
-      const entries = action.prepend ? [...action.entries, ...prev.entries] : action.entries;
-      return {
-        ...state,
-        chatByKey: {
-          ...state.chatByKey,
-          [k]: {
-            ...prev,
-            entries,
-            hasMore: action.hasMore,
-            nextCursor: action.nextCursor,
-            leafId: action.leafId ?? prev.leafId,
-            loaded: true,
-          },
-        },
-      };
-    }
+    case "set_history":
+      return updateChat(state, action.hostId, action.sessionId, (prev) => ({
+        ...prev,
+        entries: action.prepend ? [...action.entries, ...prev.entries] : action.entries,
+        hasMore: action.hasMore,
+        nextCursor: action.nextCursor,
+        leafId: action.leafId ?? prev.leafId,
+        loaded: true,
+      }));
 
     case "append_local_user": {
-      const k = chatKey(action.hostId, action.sessionId);
-      const prev = state.chatByKey[k] ?? emptyChatState();
       const entry: TranscriptEntry = {
         id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
         type: "message",
@@ -113,13 +115,11 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         text: action.text,
         timestamp: new Date().toISOString(),
       };
-      return {
-        ...state,
-        chatByKey: {
-          ...state.chatByKey,
-          [k]: { ...prev, entries: [...prev.entries, entry], liveTools: [] },
-        },
-      };
+      return updateChat(state, action.hostId, action.sessionId, (prev) => ({
+        ...prev,
+        entries: [...prev.entries, entry],
+        liveTools: [],
+      }));
     }
 
     case "host_event":
@@ -127,175 +127,157 @@ export function appReducer(state: AppState, action: AppAction): AppState {
   }
 }
 
-function applyHostEvent(state: AppState, ev: HostEvent): AppState {
-  const data = (ev.data ?? {}) as Record<string, unknown>;
-  switch (ev.event) {
-    case "host.status": {
-      const st = data as unknown as HostStatus;
-      if (!st.hostId) return state;
-      return {
-        ...state,
-        statusByHost: { ...state.statusByHost, [st.hostId]: st },
-      };
-    }
+type EventHandler = (state: AppState, hostId: string, data: Record<string, unknown>) => AppState;
 
-    case "sessions.snapshot": {
-      const sessions = Array.isArray(data.sessions) ? (data.sessions as SessionItem[]) : [];
-      return {
-        ...state,
-        sessionsByHost: { ...state.sessionsByHost, [ev.hostId]: sessions },
-      };
-    }
+function getSessionPayload(data: Record<string, unknown>): {
+  sid: string;
+  payload: Record<string, unknown>;
+} | null {
+  const sid = typeof data.sessionId === "string" ? data.sessionId : "";
+  if (!sid) return null;
+  return { sid, payload: (data.payload ?? {}) as Record<string, unknown> };
+}
 
-    case "session.upsert": {
-      const item = data as unknown as SessionItem;
-      if (!item.id) return state;
-      const cur = state.sessionsByHost[ev.hostId] ?? [];
-      return {
-        ...state,
-        sessionsByHost: { ...state.sessionsByHost, [ev.hostId]: upsertSession(cur, item) },
-      };
-    }
+const onHostStatus: EventHandler = (state, _hostId, data) => {
+  const st = data as unknown as HostStatus;
+  if (!st.hostId) return state;
+  return { ...state, statusByHost: { ...state.statusByHost, [st.hostId]: st } };
+};
 
-    case "session.removed": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      if (!sid) return state;
-      const cur = state.sessionsByHost[ev.hostId] ?? [];
-      return {
-        ...state,
-        sessionsByHost: {
-          ...state.sessionsByHost,
-          [ev.hostId]: cur.filter((s) => s.id !== sid),
-        },
-      };
-    }
+const onSessionsSnapshot: EventHandler = (state, hostId, data) => {
+  const sessions = Array.isArray(data.sessions) ? (data.sessions as SessionItem[]) : [];
+  return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: sessions } };
+};
 
-    case "chat.block_update": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      const payload = (data.payload ?? {}) as Record<string, unknown>;
-      if (!sid) return state;
-      const k = chatKey(ev.hostId, sid);
-      const prev = state.chatByKey[k] ?? emptyChatState();
-      const text = typeof payload.text === "string" ? payload.text : "";
-      const msgId = typeof payload.messageId === "string" ? payload.messageId : prev.inFlightMessageId;
-      return {
-        ...state,
-        chatByKey: {
-          ...state.chatByKey,
-          [k]: {
-            ...prev,
-            inFlightText: text,
-            inFlightMessageId: msgId,
-          },
-        },
-      };
-    }
+const onSessionUpsert: EventHandler = (state, hostId, data) => {
+  const item = data as unknown as SessionItem;
+  if (!item.id) return state;
+  const cur = state.sessionsByHost[hostId] ?? [];
+  return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: upsertSession(cur, item) } };
+};
 
-    case "chat.tool_event": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      const payload = (data.payload ?? {}) as Record<string, unknown>;
-      if (!sid || typeof payload.toolCallId !== "string") return state;
-      const k = chatKey(ev.hostId, sid);
-      const prev = state.chatByKey[k] ?? emptyChatState();
-      const nextTool: ToolActivity = {
-        toolCallId: payload.toolCallId,
-        toolName: typeof payload.toolName === "string" ? payload.toolName : "tool",
-        phase: (payload.phase as ToolActivity["phase"]) ?? "update",
-        summary: typeof payload.summary === "string" ? payload.summary : "",
-        isError: Boolean(payload.isError),
-      };
-      const idx = prev.liveTools.findIndex((t) => t.toolCallId === nextTool.toolCallId);
-      const liveTools =
-        idx >= 0
-          ? prev.liveTools.map((t, i) => (i === idx ? nextTool : t))
-          : [...prev.liveTools, nextTool];
-      return {
-        ...state,
-        chatByKey: { ...state.chatByKey, [k]: { ...prev, liveTools } },
-      };
-    }
+const onSessionRemoved: EventHandler = (state, hostId, data) => {
+  const sid = typeof data.sessionId === "string" ? data.sessionId : "";
+  if (!sid) return state;
+  const cur = state.sessionsByHost[hostId] ?? [];
+  return {
+    ...state,
+    sessionsByHost: { ...state.sessionsByHost, [hostId]: cur.filter((s) => s.id !== sid) },
+  };
+};
 
-    case "chat.settled": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      const payload = (data.payload ?? {}) as Record<string, unknown>;
-      if (!sid) return state;
-      const k = chatKey(ev.hostId, sid);
-      const prev = state.chatByKey[k] ?? emptyChatState();
-      const text = typeof payload.text === "string" ? payload.text : "";
-      const errText = typeof payload.error === "string" ? payload.error : "";
-      const leafId = typeof payload.leafId === "string" ? payload.leafId : prev.leafId;
-      const finalText = errText ? `${text}\n\n**Error:** ${errText}`.trim() : text;
-      const nextEntries = [...prev.entries];
-      if (finalText) {
-        const entryId = leafId || `settled-${Date.now()}`;
-        const existingIdx = nextEntries.findIndex((e) => e.id === entryId);
-        const settledEntry: TranscriptEntry = {
-          id: entryId,
-          type: "message",
-          role: "assistant",
-          text: finalText,
-          timestamp: new Date().toISOString(),
-        };
-        if (existingIdx >= 0) {
-          nextEntries[existingIdx] = settledEntry;
-        } else {
-          nextEntries.push(settledEntry);
-        }
-      }
-      return {
-        ...state,
-        chatByKey: {
-          ...state.chatByKey,
-          [k]: {
-            ...prev,
-            entries: nextEntries,
-            inFlightText: "",
-            inFlightMessageId: undefined,
-            leafId,
-          },
-        },
-      };
-    }
+const onBlockUpdate: EventHandler = (state, hostId, data) => {
+  const parsed = getSessionPayload(data);
+  if (!parsed) return state;
+  const text = typeof parsed.payload.text === "string" ? parsed.payload.text : "";
+  const msgId = typeof parsed.payload.messageId === "string" ? parsed.payload.messageId : undefined;
+  return updateChat(state, hostId, parsed.sid, (prev) => ({
+    ...prev,
+    inFlightText: text,
+    inFlightMessageId: msgId ?? prev.inFlightMessageId,
+  }));
+};
 
-    case "interaction.open": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      const payload = (data.payload ?? {}) as Record<string, unknown>;
-      const req = payload.request as InteractionRequest | undefined;
-      if (!sid || !req?.requestId) return state;
-      const list = state.sessionsByHost[ev.hostId] ?? [];
-      const updated = list.map((s) => {
-        if (s.id !== sid) return s;
-        const filtered = (s.pendingInteractions ?? []).filter((r) => r.requestId !== req.requestId);
-        return { ...s, status: "blocked" as const, pendingInteractions: [...filtered, req] };
-      });
-      return {
-        ...state,
-        sessionsByHost: { ...state.sessionsByHost, [ev.hostId]: updated },
-      };
-    }
+const onToolEvent: EventHandler = (state, hostId, data) => {
+  const parsed = getSessionPayload(data);
+  if (!parsed || typeof parsed.payload.toolCallId !== "string") return state;
+  const nextTool: ToolActivity = {
+    toolCallId: parsed.payload.toolCallId,
+    toolName: typeof parsed.payload.toolName === "string" ? parsed.payload.toolName : "tool",
+    phase: (parsed.payload.phase as ToolActivity["phase"]) ?? "update",
+    summary: typeof parsed.payload.summary === "string" ? parsed.payload.summary : "",
+    isError: Boolean(parsed.payload.isError),
+  };
+  return updateChat(state, hostId, parsed.sid, (prev) => {
+    const idx = prev.liveTools.findIndex((t) => t.toolCallId === nextTool.toolCallId);
+    const liveTools =
+      idx >= 0 ? prev.liveTools.map((t, i) => (i === idx ? nextTool : t)) : [...prev.liveTools, nextTool];
+    return { ...prev, liveTools };
+  });
+};
 
-    case "interaction.closed": {
-      const sid = typeof data.sessionId === "string" ? data.sessionId : "";
-      const payload = (data.payload ?? {}) as Record<string, unknown>;
-      const reqId = typeof payload.requestId === "string" ? payload.requestId : "";
-      if (!sid || !reqId) return state;
-      const list = state.sessionsByHost[ev.hostId] ?? [];
-      const updated = list.map((s) => {
-        if (s.id !== sid) return s;
-        const remaining = (s.pendingInteractions ?? []).filter((r) => r.requestId !== reqId);
-        return {
-          ...s,
-          status: remaining.length > 0 ? ("blocked" as const) : ("idle" as const),
-          pendingInteractions: remaining,
-        };
-      });
-      return {
-        ...state,
-        sessionsByHost: { ...state.sessionsByHost, [ev.hostId]: updated },
-      };
-    }
+const onChatSettled: EventHandler = (state, hostId, data) => {
+  const parsed = getSessionPayload(data);
+  if (!parsed) return state;
+  const text = typeof parsed.payload.text === "string" ? parsed.payload.text : "";
+  const errText = typeof parsed.payload.error === "string" ? parsed.payload.error : "";
+  const leafId = typeof parsed.payload.leafId === "string" ? parsed.payload.leafId : undefined;
+  const finalText = errText ? `${text}\n\n**Error:** ${errText}`.trim() : text;
 
-    default:
-      return state;
+  return updateChat(state, hostId, parsed.sid, (prev) => {
+    const nextEntries = mergeSettledEntry(prev.entries, finalText, leafId ?? prev.leafId);
+    return {
+      ...prev,
+      entries: nextEntries,
+      inFlightText: "",
+      inFlightMessageId: undefined,
+      leafId: leafId ?? prev.leafId,
+    };
+  });
+};
+
+function mergeSettledEntry(entries: TranscriptEntry[], finalText: string, leafId?: string): TranscriptEntry[] {
+  if (!finalText) return entries;
+  const nextEntries = [...entries];
+  const entryId = leafId || `settled-${Date.now()}`;
+  const settledEntry: TranscriptEntry = {
+    id: entryId,
+    type: "message",
+    role: "assistant",
+    text: finalText,
+    timestamp: new Date().toISOString(),
+  };
+  const existingIdx = nextEntries.findIndex((e) => e.id === entryId);
+  if (existingIdx >= 0) {
+    nextEntries[existingIdx] = settledEntry;
+  } else {
+    nextEntries.push(settledEntry);
   }
+  return nextEntries;
+}
+
+const onInteractionOpen: EventHandler = (state, hostId, data) => {
+  const parsed = getSessionPayload(data);
+  const req = parsed?.payload.request as InteractionRequest | undefined;
+  if (!parsed || !req?.requestId) return state;
+  const updated = (state.sessionsByHost[hostId] ?? []).map((s) => {
+    if (s.id !== parsed.sid) return s;
+    const filtered = (s.pendingInteractions ?? []).filter((r) => r.requestId !== req.requestId);
+    return { ...s, status: "blocked" as const, pendingInteractions: [...filtered, req] };
+  });
+  return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: updated } };
+};
+
+const onInteractionClosed: EventHandler = (state, hostId, data) => {
+  const parsed = getSessionPayload(data);
+  const reqId = typeof parsed?.payload.requestId === "string" ? parsed.payload.requestId : "";
+  if (!parsed || !reqId) return state;
+  const updated = (state.sessionsByHost[hostId] ?? []).map((s) => {
+    if (s.id !== parsed.sid) return s;
+    const remaining = (s.pendingInteractions ?? []).filter((r) => r.requestId !== reqId);
+    return {
+      ...s,
+      status: remaining.length > 0 ? ("blocked" as const) : ("idle" as const),
+      pendingInteractions: remaining,
+    };
+  });
+  return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: updated } };
+};
+
+const HOST_EVENT_HANDLERS: Record<string, EventHandler> = {
+  "host.status": onHostStatus,
+  "sessions.snapshot": onSessionsSnapshot,
+  "session.upsert": onSessionUpsert,
+  "session.removed": onSessionRemoved,
+  "chat.block_update": onBlockUpdate,
+  "chat.tool_event": onToolEvent,
+  "chat.settled": onChatSettled,
+  "interaction.open": onInteractionOpen,
+  "interaction.closed": onInteractionClosed,
+};
+
+function applyHostEvent(state: AppState, ev: HostEvent): AppState {
+  const handler = HOST_EVENT_HANDLERS[ev.event];
+  if (!handler) return state;
+  return handler(state, ev.hostId, (ev.data ?? {}) as Record<string, unknown>);
 }

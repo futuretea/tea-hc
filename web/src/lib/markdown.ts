@@ -28,6 +28,24 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   return defaultLinkOpen(tokens, idx, options, env, self);
 };
 
+// Render fenced code blocks with a clean language header and safe delegated copy trigger.
+md.renderer.rules.fence = (tokens, idx) => {
+  const token = tokens[idx];
+  if (!token) return "";
+  const rawLang = (token.info || "").trim().split(/\s+/)[0] ?? "";
+  const langLabel = md.utils.escapeHtml(rawLang || "text");
+  const escapedCode = md.utils.escapeHtml(token.content);
+  return (
+    `<div class="md-codeblock">` +
+    `<div class="md-codeblock-header">` +
+    `<span class="md-code-lang mono">${langLabel}</span>` +
+    `<button type="button" class="md-copy-btn" data-copy-code="true">Copy</button>` +
+    `</div>` +
+    `<pre><code>${escapedCode}</code></pre>` +
+    `</div>`
+  );
+};
+
 /**
  * Renders untrusted Markdown (assistant replies, plan docs, tool output) to safe HTML.
  * Raw HTML tags are always escaped (never parsed) and non-http(s)/mailto links are stripped.

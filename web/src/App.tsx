@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { ChatView } from "./components/ChatView";
-import { HostBar } from "./components/HostBar";
 import { InboxSidebar } from "./components/InboxSidebar";
+import { PairHostModal } from "./components/PairHostModal";
 import { TerminalView } from "./components/TerminalView";
-import { appReducer, chatKey, emptyChatState, initialAppState } from "./state/reducer";
+import { ConnectionBanner, EmptyWorkspace, WorkspaceHeader } from "./components/WorkspaceChrome";
+import {
+  type AppAction,
+  type SessionChatState,
+  appReducer,
+  chatKey,
+  emptyChatState,
+  initialAppState,
+} from "./state/reducer";
 import { createDefaultTransport } from "./transport/mygo";
 import type {
   ModelInfo,
@@ -17,26 +25,64 @@ interface AppProps {
   transport?: TeaHcTransport;
 }
 
-export function App({ transport: injectedTransport }: AppProps) {
-  const transport = useMemo(() => injectedTransport ?? createDefaultTransport(), [injectedTransport]);
-  const [state, dispatch] = useReducer(appReducer, initialAppState);
-  const [hosts, setHosts] = useState<PublicHostProfile[]>([]);
-  const [activeHostId, setActiveHostId] = useState("");
-  const [activeSessionId, setActiveSessionId] = useState("");
-  const [viewMode, setViewMode] = useState<"chat" | "screen">("chat");
-  const [modelsBySession, setModelsBySession] = useState<Record<string, ModelInfo[]>>({});
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
-      return "light";
-    }
-    return "dark";
-  });
+function getInitialTheme(): "dark" | "light" {
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
+    return "light";
+  }
+  return "dark";
+}
+
+function useSessionSync(
+  transport: TeaHcTransport,
+  activeHostId: string,
+  activeSession: SessionItem | undefined,
+  hostConnected: boolean,
+  dispatch: React.Dispatch<AppAction>,
+  setModelsBySession: React.Dispatch<React.SetStateAction<Record<string, ModelInfo[]>>>,
+) {
+  const sessionId = activeSession?.id ?? "";
+  const teaBound = Boolean(activeSession?.teaBound);
+  const leafId = activeSession?.leafId ?? "";
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    if (!activeHostId || !teaBound || !hostConnected || !sessionId) return;
+    let cancelled = false;
+    void transport
+      .request<TranscriptPage>(activeHostId, "session.history", { sessionId, limit: 50 })
+      .then((page) => {
+        if (cancelled || !page) return;
+        dispatch({
+          type: "set_history",
+          hostId: activeHostId,
+          sessionId,
+          entries: page.entries ?? [],
+          hasMore: Boolean(page.hasMore),
+          nextCursor: page.nextCursor,
+          leafId: page.leafId,
+        });
+      })
+      .catch(() => undefined);
 
+    void transport
+      .request<{ models?: ModelInfo[] }>(activeHostId, "session.models", { sessionId })
+      .then((res) => {
+        if (cancelled || !res?.models) return;
+        setModelsBySession((prev) => ({ ...prev, [chatKey(activeHostId, sessionId)]: res.models! }));
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [transport, activeHostId, sessionId, teaBound, leafId, hostConnected, dispatch, setModelsBySession]);
+}
+
+function useHostBootstrap(
+  transport: TeaHcTransport,
+  dispatch: React.Dispatch<AppAction>,
+  setHosts: React.Dispatch<React.SetStateAction<PublicHostProfile[]>>,
+  setActiveHostId: React.Dispatch<React.SetStateAction<string>>,
+) {
   const loadHostData = useCallback(
     async (hostId: string) => {
       try {
@@ -46,118 +92,122 @@ export function App({ transport: injectedTransport }: AppProps) {
           const res = await transport.request<{ sessions?: SessionItem[] }>(hostId, "sessions.list");
           dispatch({ type: "set_sessions", hostId, sessions: res?.sessions ?? [] });
         }
-      } catch {
-        // Status banner reflects offline/reconnecting state
+      } catch (err) {
+        dispatch({
+          type: "set_status",
+          status: {
+            hostId,
+            state: "offline",
+            transport: "",
+            rttMs: 0,
+            lastError: err instanceof Error ? err.message : String(err),
+          },
+        });
       }
     },
-    [transport],
+    [transport, dispatch],
   );
 
-  // Initial host list + global event subscription
   useEffect(() => {
     let active = true;
     void transport.listHosts().then((list) => {
       if (!active) return;
       setHosts(list);
-      const firstId = list[0]?.id ?? "";
-      setActiveHostId((cur) => cur || firstId);
-      for (const h of list) {
-        void loadHostData(h.id);
-      }
+      setActiveHostId((cur) => cur || list[0]?.id || "");
+      for (const h of list) void loadHostData(h.id);
     });
-
-    const unsub = transport.subscribeEvents((ev) => {
-      dispatch({ type: "host_event", ev });
-    });
+    const unsub = transport.subscribeEvents((ev) => dispatch({ type: "host_event", ev }));
     return () => {
       active = false;
       unsub();
     };
-  }, [transport, loadHostData]);
+  }, [transport, loadHostData, dispatch, setHosts, setActiveHostId]);
 
-  const sessions = state.sessionsByHost[activeHostId] ?? [];
-  const activeStatus = state.statusByHost[activeHostId];
-  const hostConnected = activeStatus?.state === "connected";
+  return loadHostData;
+}
 
-  const activeSession = useMemo(() => {
-    if (sessions.length === 0) return undefined;
-    return sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
-  }, [sessions, activeSessionId]);
-
-  const effectiveSessionId = activeSession?.id ?? "";
-  const effectiveViewMode = activeSession && !activeSession.teaBound ? "screen" : viewMode;
-
-  // Load branch history + available models whenever active Tea session or its leafId changes
-  const activeLeafId = activeSession?.leafId ?? "";
-  useEffect(() => {
-    if (!activeHostId || !activeSession?.teaBound || !hostConnected) return;
-    let cancelled = false;
-    void transport
-      .request<TranscriptPage>(activeHostId, "session.history", {
-        sessionId: activeSession.id,
-        limit: 50,
-      })
-      .then((page) => {
-        if (cancelled || !page) return;
-        dispatch({
-          type: "set_history",
-          hostId: activeHostId,
-          sessionId: activeSession.id,
-          entries: page.entries ?? [],
-          hasMore: Boolean(page.hasMore),
-          nextCursor: page.nextCursor,
-          leafId: page.leafId,
+function ActiveSessionPane({
+  transport,
+  hostId,
+  hostConnected,
+  session,
+  chat,
+  models,
+  viewMode,
+  theme,
+  dispatch,
+  onCreateSession,
+  onOpenPairModal,
+  onLoadMore,
+}: {
+  transport: TeaHcTransport;
+  hostId: string;
+  hostConnected: boolean;
+  session?: SessionItem;
+  chat: SessionChatState;
+  models: ModelInfo[];
+  viewMode: "chat" | "screen";
+  theme: "dark" | "light";
+  dispatch: React.Dispatch<AppAction>;
+  onCreateSession: (kind: "tea" | "shell") => Promise<void>;
+  onOpenPairModal: () => void;
+  onLoadMore: () => Promise<void>;
+}) {
+  if (!session) {
+    return (
+      <EmptyWorkspace
+        hostConnected={hostConnected}
+        onCreateSession={onCreateSession}
+        onOpenPairModal={onOpenPairModal}
+      />
+    );
+  }
+  if (viewMode !== "chat" || !session.teaBound) {
+    return <TerminalView transport={transport} hostId={hostId} sessionId={session.id} theme={theme} />;
+  }
+  return (
+    <ChatView
+      session={session}
+      chat={chat}
+      models={models}
+      disabled={!hostConnected}
+      onLoadMore={onLoadMore}
+      onSendPrompt={async (text, deliverAs) => {
+        dispatch({ type: "append_local_user", hostId, sessionId: session.id, text });
+        await transport.request(hostId, "session.prompt", {
+          sessionId: session.id,
+          text,
+          ...(deliverAs ? { deliverAs } : {}),
         });
-      })
-      .catch(() => {});
-
-    void transport
-      .request<{ models?: ModelInfo[] }>(activeHostId, "session.models", {
-        sessionId: activeSession.id,
-      })
-      .then((res) => {
-        if (cancelled || !res?.models) return;
-        setModelsBySession((prev) => ({
-          ...prev,
-          [chatKey(activeHostId, activeSession.id)]: res.models!,
-        }));
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
-  }, [transport, activeHostId, activeSession?.id, activeSession?.teaBound, activeLeafId, hostConnected]);
-
-  const activeChat =
-    activeHostId && effectiveSessionId
-      ? state.chatByKey[chatKey(activeHostId, effectiveSessionId)] ?? emptyChatState()
-      : emptyChatState();
-
-  const handleAddHost = async (name: string, uri: string) => {
-    const created = await transport.addHostByURI(name, uri);
-    setHosts((prev) => [...prev, created]);
-    setActiveHostId(created.id);
-    setActiveSessionId("");
-    await loadHostData(created.id);
-  };
-
-  const handleRemoveHost = async (hostId: string) => {
-    await transport.removeHost(hostId);
-    setHosts((prev) => {
-      const next = prev.filter((h) => h.id !== hostId);
-      if (activeHostId === hostId) {
-        setActiveHostId(next[0]?.id ?? "");
-        setActiveSessionId("");
+      }}
+      onAbort={() => transport.request(hostId, "session.abort", { sessionId: session.id }).then(() => undefined)}
+      onSelectModel={(provider, modelId) =>
+        transport.request(hostId, "session.set_model", { sessionId: session.id, provider, modelId }).then(() => undefined)
       }
-      return next;
-    });
-  };
+      onSelectThinking={(level) =>
+        transport.request(hostId, "session.set_thinking", { sessionId: session.id, level }).then(() => undefined)
+      }
+      onRespondInteraction={async (requestId, response) => {
+        await transport.request(hostId, "interaction.respond", { sessionId: session.id, requestId, response });
+      }}
+    />
+  );
+}
 
-  const handleCreateSession = async (kind: "tea" | "shell") => {
+function useSessionActions(
+  transport: TeaHcTransport,
+  activeHostId: string,
+  effectiveSessionId: string,
+  nextCursor: string | undefined,
+  dispatch: React.Dispatch<AppAction>,
+  setActiveSessionId: React.Dispatch<React.SetStateAction<string>>,
+  setViewMode: React.Dispatch<React.SetStateAction<"chat" | "screen">>,
+) {
+  const createSession = async (kind: "tea" | "shell", cwd?: string) => {
     if (!activeHostId) return;
     const res = await transport.request<{ session?: SessionItem }>(activeHostId, "session.create", {
       kind,
+      ...(cwd ? { cwd } : {}),
     });
     if (res?.session) {
       setActiveSessionId(res.session.id);
@@ -165,11 +215,17 @@ export function App({ transport: injectedTransport }: AppProps) {
     }
   };
 
-  const handleLoadMore = async () => {
-    if (!activeHostId || !effectiveSessionId || !activeChat.nextCursor) return;
+  const killSession = async (sessionId: string) => {
+    if (!activeHostId) return;
+    await transport.request(activeHostId, "session.kill", { sessionId }).catch(() => undefined);
+    if (effectiveSessionId === sessionId) setActiveSessionId("");
+  };
+
+  const loadMore = async () => {
+    if (!activeHostId || !effectiveSessionId || !nextCursor) return;
     const page = await transport.request<TranscriptPage>(activeHostId, "session.history", {
       sessionId: effectiveSessionId,
-      beforeCursor: activeChat.nextCursor,
+      beforeCursor: nextCursor,
       limit: 50,
     });
     dispatch({
@@ -184,144 +240,170 @@ export function App({ transport: injectedTransport }: AppProps) {
     });
   };
 
-  const handleSendPrompt = async (text: string, deliverAs?: "steer" | "followUp") => {
-    if (!activeHostId || !effectiveSessionId) return;
-    dispatch({ type: "append_local_user", hostId: activeHostId, sessionId: effectiveSessionId, text });
-    await transport.request(activeHostId, "session.prompt", {
-      sessionId: effectiveSessionId,
-      text,
-      ...(deliverAs ? { deliverAs } : {}),
+  return { createSession, killSession, loadMore };
+}
+
+function useHostActions(
+  transport: TeaHcTransport,
+  activeHostId: string,
+  loadHostData: (hostId: string) => Promise<void>,
+  setHosts: React.Dispatch<React.SetStateAction<PublicHostProfile[]>>,
+  setActiveHostId: React.Dispatch<React.SetStateAction<string>>,
+  setActiveSessionId: React.Dispatch<React.SetStateAction<string>>,
+) {
+  const selectHost = (id: string) => {
+    setActiveHostId(id);
+    setActiveSessionId("");
+    void loadHostData(id);
+  };
+
+  const addHost = async (name: string, uri: string) => {
+    const created = await transport.addHostByURI(name, uri);
+    setHosts((prev) => [...prev, created]);
+    setActiveHostId(created.id);
+    setActiveSessionId("");
+    await loadHostData(created.id);
+  };
+
+  const removeHost = async (hostId: string) => {
+    await transport.removeHost(hostId);
+    setHosts((prev) => {
+      const next = prev.filter((h) => h.id !== hostId);
+      if (activeHostId === hostId) {
+        setActiveHostId(next[0]?.id ?? "");
+        setActiveSessionId("");
+      }
+      return next;
     });
   };
 
-  const handleRespondInteraction = async (requestId: string, response: unknown) => {
-    if (!activeHostId || !effectiveSessionId) return;
-    await transport.request(activeHostId, "interaction.respond", {
-      sessionId: effectiveSessionId,
-      requestId,
-      response,
-    });
+  return { selectHost, addHost, removeHost };
+}
+
+function useWorkbenchController(transport: TeaHcTransport) {
+  const [state, dispatch] = useReducer(appReducer, initialAppState);
+  const [hosts, setHosts] = useState<PublicHostProfile[]>([]);
+  const [activeHostId, setActiveHostId] = useState("");
+  const [activeSessionId, setActiveSessionId] = useState("");
+  const [viewMode, setViewMode] = useState<"chat" | "screen">("chat");
+  const [modelsBySession, setModelsBySession] = useState<Record<string, ModelInfo[]>>({});
+
+  const loadHostData = useHostBootstrap(transport, dispatch, setHosts, setActiveHostId);
+  const sessions = state.sessionsByHost[activeHostId] ?? [];
+  const activeStatus = state.statusByHost[activeHostId];
+  const hostConnected = activeStatus?.state === "connected";
+  const activeSession = useMemo(
+    () => (sessions.length === 0 ? undefined : sessions.find((s) => s.id === activeSessionId) ?? sessions[0]),
+    [sessions, activeSessionId],
+  );
+  const effectiveSessionId = activeSession?.id ?? "";
+  const effectiveViewMode = activeSession && !activeSession.teaBound ? "screen" : viewMode;
+  const activeChat =
+    activeHostId && effectiveSessionId
+      ? state.chatByKey[chatKey(activeHostId, effectiveSessionId)] ?? emptyChatState()
+      : emptyChatState();
+
+  useSessionSync(transport, activeHostId, activeSession, hostConnected, dispatch, setModelsBySession);
+  const hostActions = useHostActions(transport, activeHostId, loadHostData, setHosts, setActiveHostId, setActiveSessionId);
+  const sessionActions = useSessionActions(
+    transport,
+    activeHostId,
+    effectiveSessionId,
+    activeChat.nextCursor,
+    dispatch,
+    setActiveSessionId,
+    setViewMode,
+  );
+
+  const selectSession = (sid: string) => {
+    setActiveSessionId(sid);
+    const target = sessions.find((s) => s.id === sid);
+    if (target) setViewMode(target.teaBound ? "chat" : "screen");
   };
+
+  return {
+    hosts,
+    activeHostId,
+    activeHostName: hosts.find((h) => h.id === activeHostId)?.name ?? "",
+    activeStatus,
+    hostConnected,
+    sessions,
+    activeSession,
+    effectiveSessionId,
+    effectiveViewMode,
+    activeChat,
+    models: activeSession ? modelsBySession[chatKey(activeHostId, activeSession.id)] ?? [] : [],
+    dispatch,
+    setViewMode,
+    selectSession,
+    ...hostActions,
+    ...sessionActions,
+  };
+}
+
+export function App({ transport: injectedTransport }: AppProps) {
+  const transport = useMemo(() => injectedTransport ?? createDefaultTransport(), [injectedTransport]);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">(getInitialTheme);
+  const wb = useWorkbenchController(transport);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   return (
-    <div className="app-shell">
-      <HostBar
-        hosts={hosts}
-        activeHostId={activeHostId}
-        status={activeStatus}
+    <div className="workbench-shell">
+      <InboxSidebar
+        hosts={wb.hosts}
+        activeHostId={wb.activeHostId}
+        status={wb.activeStatus}
+        sessions={wb.sessions}
+        activeSessionId={wb.effectiveSessionId}
+        defaultCwd={wb.activeSession?.cwd ?? ""}
+        open={sidebarOpen}
+        hostConnected={wb.hostConnected}
         theme={theme}
-        onSelectHost={(id) => {
-          setActiveHostId(id);
-          setActiveSessionId("");
-          void loadHostData(id);
+        onSelectHost={wb.selectHost}
+        onOpenPairModal={() => setPairOpen(true)}
+        onRemoveHost={wb.removeHost}
+        onSelectSession={(sid) => {
+          wb.selectSession(sid);
+          setSidebarOpen(false);
         }}
-        onAddHost={handleAddHost}
-        onRemoveHost={handleRemoveHost}
+        onCreateSession={wb.createSession}
+        onKillSession={wb.killSession}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-        onToggleSidebar={() => setSidebarOpen((o) => !o)}
+        onCloseMobile={() => setSidebarOpen(false)}
       />
 
-      <div className="workspace-body">
-        <InboxSidebar
-          sessions={sessions}
-          activeSessionId={effectiveSessionId}
-          open={sidebarOpen}
-          hostConnected={hostConnected}
-          onSelectSession={(sid) => {
-            setActiveSessionId(sid);
-            const target = sessions.find((s) => s.id === sid);
-            if (target) setViewMode(target.teaBound ? "chat" : "screen");
-            setSidebarOpen(false);
-          }}
-          onCreateSession={handleCreateSession}
+      <main className="main-panel">
+        <ConnectionBanner status={wb.activeStatus} />
+        <WorkspaceHeader
+          hostName={wb.activeHostName}
+          activeSession={wb.activeSession}
+          effectiveViewMode={wb.effectiveViewMode}
+          onToggleSidebar={() => setSidebarOpen((o) => !o)}
+          onChangeViewMode={wb.setViewMode}
+          onKillSession={wb.killSession}
         />
+        <ActiveSessionPane
+          transport={transport}
+          hostId={wb.activeHostId}
+          hostConnected={wb.hostConnected}
+          session={wb.activeSession}
+          chat={wb.activeChat}
+          models={wb.models}
+          viewMode={wb.effectiveViewMode}
+          theme={theme}
+          dispatch={wb.dispatch}
+          onCreateSession={(kind) => wb.createSession(kind)}
+          onOpenPairModal={() => setPairOpen(true)}
+          onLoadMore={wb.loadMore}
+        />
+      </main>
 
-        <main className="main-panel">
-          {!activeSession ? (
-            <div className="empty-workspace">
-              <h2>{hostConnected ? "Select or create a session" : "Waiting for host"}</h2>
-              <p>
-                {hostConnected
-                  ? "Use + Tea in the inbox to start a structured Tea session, or + Shell for a raw terminal."
-                  : "Start tea-hc daemon on the host machine or switch to another host above."}
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="session-tabs">
-                <div className="session-heading">
-                  <strong>{activeSession.title}</strong>
-                  <span className={`dot dot-${activeSession.status}`} />
-                  <span className="status-text">{activeSession.status}</span>
-                </div>
-                <div className="tab-group" role="tablist" aria-label="Session view mode">
-                  {activeSession.teaBound && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={effectiveViewMode === "chat"}
-                      className={`tab-btn ${effectiveViewMode === "chat" ? "active" : ""}`}
-                      onClick={() => setViewMode("chat")}
-                    >
-                      Chat
-                    </button>
-                  )}
-                  {activeSession.hasPty && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={effectiveViewMode === "screen"}
-                      className={`tab-btn ${effectiveViewMode === "screen" ? "active" : ""}`}
-                      onClick={() => setViewMode("screen")}
-                    >
-                      Screen
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {effectiveViewMode === "chat" && activeSession.teaBound ? (
-                <ChatView
-                  session={activeSession}
-                  chat={activeChat}
-                  models={modelsBySession[chatKey(activeHostId, activeSession.id)] ?? []}
-                  disabled={!hostConnected}
-                  onLoadMore={handleLoadMore}
-                  onSendPrompt={handleSendPrompt}
-                  onAbort={() =>
-                    transport.request(activeHostId, "session.abort", { sessionId: activeSession.id }).then(() => {})
-                  }
-                  onSelectModel={(provider, modelId) =>
-                    transport
-                      .request(activeHostId, "session.set_model", {
-                        sessionId: activeSession.id,
-                        provider,
-                        modelId,
-                      })
-                      .then(() => {})
-                  }
-                  onSelectThinking={(level) =>
-                    transport
-                      .request(activeHostId, "session.set_thinking", {
-                        sessionId: activeSession.id,
-                        level,
-                      })
-                      .then(() => {})
-                  }
-                  onRespondInteraction={handleRespondInteraction}
-                />
-              ) : (
-                <TerminalView
-                  transport={transport}
-                  hostId={activeHostId}
-                  sessionId={activeSession.id}
-                  theme={theme}
-                />
-              )}
-            </>
-          )}
-        </main>
-      </div>
+      <PairHostModal open={pairOpen} onClose={() => setPairOpen(false)} onAddHost={wb.addHost} />
     </div>
   );
 }
