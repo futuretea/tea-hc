@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/insta
 
 ## Features
 
-- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`) and optionally `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Works with `hc` alone (`@futuretea/tea` is optional); pass `--disable-exec` to disable `host.exec`.
-- **Headless static CLI (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), `tea-hc doctor`, `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), and structured `tea` commands (`history`, `abort`, `respond`).
+- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`) and optionally `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Supports scoped revocable pairing tokens (`tea-hc token create|ls|revoke` with `readonly`/`agent`/`admin` roles, `allowedRoots`, `--no-exec`, `--allow-approve`, and `--ttl`), `0600` rotated JSONL audit logging (`--audit-log`), and chunked SHA-256 verified file transfers (`tea-hc cp`).
+- **Headless static CLI & MCP (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), `tea-hc doctor`, `tea-hc cp`, `tea-hc mcp` (thin stdio MCP server), `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), and structured `tea` commands (`history`, `abort`, `respond`).
 - **Desktop client (`tea-hc`)**: built on `github.com/egoist/mygo` WebView mode with an embedded React + TypeScript + `xterm.js` frontend decoupled via `TeaHcTransport`.
 - **Pairing (`tea-hc pair`)**: prints or rotates (`--rotate`) `tea-hc://connect?u=...&k=...` URIs backed by `0600` symlink-safe `daemon.json`.
 
@@ -28,9 +28,14 @@ tea-hc daemon --relay wss://relay.example.com
 # 2. Verify local hc socket, daemon state, and relay /healthz
 tea-hc doctor
 
-# 3. Print pairing URI for remote CLI or desktop clients
+# 3. Print admin pairing URI, or mint a revocable scoped token for an external agent
 tea-hc pair
+tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 24h
+tea-hc token ls
+tea-hc token revoke <tokenId> --yes
 ```
+
+> **Security boundary note**: `allowedRoots` is enforced strictly on `file.stat`/`file.get`/`file.put`, `host.exec` `cwd`, and `session.create` `cwd`. Because `hc` runs processes under the host OS user (not a container/chroot), use `--role readonly` (or OS-level user isolation) when strict filesystem sandboxing is required.
 
 For persistent background operation, see [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) (Linux user `systemd`) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist) (macOS `launchd`).
 
@@ -44,6 +49,7 @@ export TEA_HC_PAIR_URI='tea-hc://connect?...'
 tea-hc doctor --json
 tea-hc info --json
 tea-hc exec --cwd /srv/app -- git status -s
+tea-hc cp ./patch.diff :/srv/app/patch.diff --overwrite --json
 tea-hc ls --json
 tea-hc new --cwd /srv/app --name tests -- go test ./...
 tea-hc wait hc:t1 --timeout 180s --json

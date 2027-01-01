@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/futuretea/tea-hc/internal/daemon/fileops"
 	"github.com/futuretea/tea-hc/internal/proto"
 	"github.com/futuretea/tea-relay/pkg/e2e"
 	"github.com/futuretea/tea-relay/pkg/relayclient"
@@ -25,17 +26,20 @@ type clientSession struct {
 	id      string
 	ctx     context.Context
 	cancel  context.CancelFunc
+	policy  ClientPolicy
+	uploads *fileops.StageManager
 	sendRaw func(ctx context.Context, raw []byte) error
 	closeFn func()
 
-	sendMu  sync.Mutex
-	mu      sync.Mutex
-	hs      *e2e.HostHandshake
-	hsTimer *time.Timer
-	sess    *e2e.Session
-	nextPTY uint32
-	ptys    map[uint32]PTYHandle
-	closed  bool
+	sendMu   sync.Mutex
+	mu       sync.Mutex
+	hs       *e2e.HostHandshake
+	hsTimer  *time.Timer
+	expTimer *time.Timer
+	sess     *e2e.Session
+	nextPTY  uint32
+	ptys     map[uint32]PTYHandle
+	closed   bool
 }
 
 func (cs *clientSession) closeAll() {
@@ -49,6 +53,10 @@ func (cs *clientSession) closeAll() {
 	if cs.hsTimer != nil {
 		cs.hsTimer.Stop()
 		cs.hsTimer = nil
+	}
+	if cs.expTimer != nil {
+		cs.expTimer.Stop()
+		cs.expTimer = nil
 	}
 	if cs.sess != nil {
 		cs.sess.Close()
@@ -64,6 +72,9 @@ func (cs *clientSession) closeAll() {
 
 	if cancel != nil {
 		cancel()
+	}
+	if cs.uploads != nil {
+		cs.uploads.CloseAll()
 	}
 	for _, p := range ptys {
 		_ = p.Close()
@@ -134,6 +145,7 @@ func (d *Daemon) handleDirectWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer d.directConns.Add(-1)
 
+	code, policy := d.resolveDirectWSCred(strings.TrimSpace(r.URL.Query().Get("room")))
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 	})
@@ -144,7 +156,7 @@ func (d *Daemon) handleDirectWS(w http.ResponseWriter, r *http.Request) {
 
 	var wmu sync.Mutex
 	cid := fmt.Sprintf("ws-%d", d.nextClient.Add(1))
-	cs, err := d.newClientSession(cid, func(ctx context.Context, raw []byte) error {
+	cs, err := d.newClientSession(cid, code, policy, func(ctx context.Context, raw []byte) error {
 		wmu.Lock()
 		defer wmu.Unlock()
 		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -173,17 +185,18 @@ func (d *Daemon) handleDirectWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func relayClientKey(clientID uint32) string {
-	return fmt.Sprintf("relay-%d", clientID)
+func relayClientKey(tokenID string, clientID uint32) string {
+	return fmt.Sprintf("relay-%s-%d", tokenID, clientID)
 }
 
-func (d *Daemon) onRelayDisconnected(_ error) {
-	// Relay rooms reset clientID sequences on reconnect; purge all prior relay-* sessions
+func (d *Daemon) onRelayDisconnected(tokenID string, _ error) {
+	// Relay rooms reset clientID sequences on reconnect; purge all prior sessions for this room
 	// and their attached PTY streams so stale ciphertext can never leak into new clients.
+	prefix := fmt.Sprintf("relay-%s-", tokenID)
 	d.clientsMu.Lock()
 	var stale []*clientSession
 	for k, cs := range d.clients {
-		if strings.HasPrefix(k, "relay-") {
+		if strings.HasPrefix(k, prefix) {
 			stale = append(stale, cs)
 			delete(d.clients, k)
 		}
@@ -194,24 +207,36 @@ func (d *Daemon) onRelayDisconnected(_ error) {
 	}
 }
 
-func (d *Daemon) onRelayClientOpen(clientID uint32) {
-	key := relayClientKey(clientID)
-	_, err := d.newClientSession(key, func(ctx context.Context, raw []byte) error {
-		return d.relayMux.SendToClient(ctx, clientID, raw)
+func (d *Daemon) onRelayClientOpen(tokenID string, clientID uint32) {
+	d.relayMu.Lock()
+	room := d.relayRooms[tokenID]
+	d.relayMu.Unlock()
+	if room == nil || room.policy.IsExpired(time.Now()) {
+		if room != nil && room.mux != nil {
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = room.mux.CloseClient(cctx, clientID)
+		}
+		return
+	}
+	key := relayClientKey(tokenID, clientID)
+	mux := room.mux
+	_, err := d.newClientSession(key, room.connectCode, room.policy, func(ctx context.Context, raw []byte) error {
+		return mux.SendToClient(ctx, clientID, raw)
 	}, func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.relayMux.CloseClient(cctx, clientID)
+		_ = mux.CloseClient(cctx, clientID)
 	})
 	if err != nil {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.relayMux.CloseClient(cctx, clientID)
+		_ = mux.CloseClient(cctx, clientID)
 	}
 }
 
-func (d *Daemon) onRelayClientData(clientID uint32, payload []byte) {
-	key := relayClientKey(clientID)
+func (d *Daemon) onRelayClientData(tokenID string, clientID uint32, payload []byte) {
+	key := relayClientKey(tokenID, clientID)
 	d.clientsMu.RLock()
 	cs := d.clients[key]
 	d.clientsMu.RUnlock()
@@ -223,12 +248,12 @@ func (d *Daemon) onRelayClientData(clientID uint32, payload []byte) {
 	}
 }
 
-func (d *Daemon) onRelayClientClose(clientID uint32) {
-	d.removeClientSession(relayClientKey(clientID))
+func (d *Daemon) onRelayClientClose(tokenID string, clientID uint32) {
+	d.removeClientSession(relayClientKey(tokenID, clientID))
 }
 
-func (d *Daemon) newClientSession(id string, sendRaw func(context.Context, []byte) error, closeFn func()) (*clientSession, error) {
-	hs, err := e2e.NewHostHandshake(d.connectCode)
+func (d *Daemon) newClientSession(id string, connectCode []byte, policy ClientPolicy, sendRaw func(context.Context, []byte) error, closeFn func()) (*clientSession, error) {
+	hs, err := e2e.NewHostHandshake(connectCode)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +262,8 @@ func (d *Daemon) newClientSession(id string, sendRaw func(context.Context, []byt
 		id:      id,
 		ctx:     cctx,
 		cancel:  ccancel,
+		policy:  policy,
+		uploads: fileops.NewStageManager(),
 		sendRaw: sendRaw,
 		closeFn: closeFn,
 		hs:      hs,
@@ -250,21 +277,43 @@ func (d *Daemon) newClientSession(id string, sendRaw func(context.Context, []byt
 		old.closeAll()
 	}
 
-	if d.handshakeTimeout > 0 {
-		cs.mu.Lock()
-		if !cs.closed && cs.sess == nil {
-			cs.hsTimer = time.AfterFunc(d.handshakeTimeout, func() {
-				cs.mu.Lock()
-				established := cs.sess != nil
-				cs.mu.Unlock()
-				if !established {
-					d.removeClientSessionIfSame(id, cs)
-				}
-			})
-		}
-		cs.mu.Unlock()
+	// Re-check token status AFTER inserting into d.clients to close the race window
+	// where token.revoke swept d.clients before this session was registered.
+	if !d.isSessionAuthorized(cs, time.Now()) {
+		d.removeClientSessionIfSame(id, cs)
+		return nil, errors.New("pairing token expired or revoked")
 	}
+
+	d.armSessionTimers(id, cs)
 	return cs, nil
+}
+
+func (d *Daemon) armSessionTimers(id string, cs *clientSession) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.closed {
+		return
+	}
+	if d.handshakeTimeout > 0 && cs.sess == nil {
+		cs.hsTimer = time.AfterFunc(d.handshakeTimeout, func() {
+			cs.mu.Lock()
+			established := cs.sess != nil
+			cs.mu.Unlock()
+			if !established {
+				d.removeClientSessionIfSame(id, cs)
+			}
+		})
+	}
+	if !cs.policy.ExpiresAt.IsZero() {
+		rem := time.Until(cs.policy.ExpiresAt)
+		if rem <= 0 {
+			go d.removeClientSessionIfSame(id, cs)
+			return
+		}
+		cs.expTimer = time.AfterFunc(rem, func() {
+			d.removeClientSessionIfSame(id, cs)
+		})
+	}
 }
 
 func (d *Daemon) removeClientSession(id string) {
@@ -332,6 +381,10 @@ func (d *Daemon) handleClientRawFrame(cs *clientSession, data []byte) bool {
 	if sess == nil {
 		return d.handleHandshakeFrame(cs, hs, data)
 	}
+	if !d.isSessionAuthorized(cs, time.Now()) {
+		d.removeClientSessionIfSame(cs.id, cs)
+		return false
+	}
 	kind, pt, err := sess.Decrypt(data)
 	if err != nil {
 		return false
@@ -352,6 +405,13 @@ func (d *Daemon) handleClientRawFrame(cs *clientSession, data []byte) bool {
 }
 
 func (d *Daemon) handleClientPTYFrame(cs *clientSession, pt []byte) {
+	if !d.isSessionAuthorized(cs, time.Now()) {
+		d.removeClientSessionIfSame(cs.id, cs)
+		return
+	}
+	if cs.policy.Role == RoleReadOnly {
+		return
+	}
 	termChanID, sub, payload, err := proto.DecodePTYFrame(pt)
 	if err != nil {
 		return

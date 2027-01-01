@@ -62,12 +62,16 @@ type SessionItem struct {
 }
 
 type HostInfo struct {
-	HostID        string `json:"hostId"`
-	Hostname      string `json:"hostname"`
-	HCConnected   bool   `json:"hcConnected"`
-	TeaCount      int    `json:"teaCount"`
-	TerminalCount int    `json:"terminalCount"`
-	Version       string `json:"version"`
+	HostID        string   `json:"hostId"`
+	Hostname      string   `json:"hostname"`
+	HCConnected   bool     `json:"hcConnected"`
+	TeaCount      int      `json:"teaCount"`
+	TerminalCount int      `json:"terminalCount"`
+	Version       string   `json:"version"`
+	Role          string   `json:"role,omitempty"`
+	TokenID       string   `json:"tokenId,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	AllowedRoots  []string `json:"allowedRoots,omitempty"`
 }
 
 type SessionCreateParams struct {

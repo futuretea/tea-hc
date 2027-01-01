@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/coder/websocket"
@@ -38,7 +39,18 @@ func (c *Client) buildDialCandidates() ([]dialCandidate, error) {
 		list = append(list, dialCandidate{transport: "local", url: c.profile.LocalURL, timeout: 2 * time.Second})
 	}
 	if c.profile.LANURL != "" {
-		list = append(list, dialCandidate{transport: "lan", url: c.profile.LANURL, timeout: c.opts.LANDialTimeout})
+		lanURL := c.profile.LANURL
+		if room, err := e2e.DeriveRoutingToken(c.connectCode); err == nil {
+			if u, uerr := url.Parse(lanURL); uerr == nil {
+				q := u.Query()
+				if q.Get("room") == "" {
+					q.Set("room", room)
+					u.RawQuery = q.Encode()
+					lanURL = u.String()
+				}
+			}
+		}
+		list = append(list, dialCandidate{transport: "lan", url: lanURL, timeout: c.opts.LANDialTimeout})
 	}
 	if c.profile.RelayURL != "" {
 		room, err := e2e.DeriveRoutingToken(c.connectCode)

@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/notify"
 	"github.com/futuretea/tea-hc/internal/teabridge"
@@ -108,7 +108,16 @@ type Options struct {
 	HandshakeTimeout time.Duration
 	MaxDirectConns   int
 	NotifySink       notify.Sink
+	AuditLogger      audit.Logger
 	Logger           *slog.Logger
+}
+
+type relayRoom struct {
+	tokenID     string
+	connectCode []byte
+	policy      ClientPolicy
+	mux         *relayclient.HostMuxClient
+	cancel      context.CancelFunc
 }
 
 // Daemon bridges hc + tea instances to E2E-encrypted local, LAN, and relay clients.
@@ -118,6 +127,8 @@ type Daemon struct {
 	hc               HCBackend
 	bridge           *teabridge.Server
 	sink             notify.Sink
+	audit            audit.Logger
+	stateMu          sync.RWMutex
 	state            State
 	connectCode      []byte
 	hostname         string
@@ -132,7 +143,9 @@ type Daemon struct {
 	lanSrv      *http.Server
 	localURL    string
 	lanURL      string
-	relayMux    *relayclient.HostMuxClient
+	relayMu     sync.Mutex
+	closing     bool
+	relayRooms  map[string]*relayRoom
 	hcOnline    atomic.Bool
 	eventSeq    atomic.Uint64
 	nextClient  atomic.Uint64
@@ -140,6 +153,9 @@ type Daemon struct {
 
 	projMu    sync.RWMutex
 	terminals map[string]hcclient.Terminal
+
+	ownerMu        sync.RWMutex
+	createdByToken map[string]string
 
 	clientsMu sync.RWMutex
 	clients   map[string]*clientSession
@@ -170,6 +186,9 @@ func normalizeOptions(opts Options) Options {
 	if opts.NotifySink == nil {
 		opts.NotifySink = notify.NoopSink{}
 	}
+	if opts.AuditLogger == nil {
+		opts.AuditLogger = audit.NoopLogger{}
+	}
 	return opts
 }
 
@@ -198,12 +217,15 @@ func New(opts Options) (*Daemon, error) {
 		log:              opts.Logger,
 		hc:               backend,
 		sink:             opts.NotifySink,
+		audit:            opts.AuditLogger,
 		state:            st,
 		connectCode:      codeBytes,
 		hostname:         hostname,
 		handshakeTimeout: opts.HandshakeTimeout,
 		maxDirectConns:   opts.MaxDirectConns,
+		relayRooms:       make(map[string]*relayRoom),
 		terminals:        make(map[string]hcclient.Terminal),
+		createdByToken:   make(map[string]string),
 		clients:          make(map[string]*clientSession),
 	}
 	d.bridge = teabridge.NewServer(teabridge.Options{
@@ -238,7 +260,7 @@ func (d *Daemon) Start(parent context.Context) error {
 		d.runHCWatchLoop()
 	}()
 	if d.state.RelayURL != "" {
-		if err := d.startRelayClient(); err != nil {
+		if err := d.syncRelayRooms(); err != nil {
 			_ = d.Close()
 			return err
 		}
@@ -280,36 +302,6 @@ func (d *Daemon) startWSListeners() error {
 	return nil
 }
 
-func (d *Daemon) startRelayClient() error {
-	roomToken, err := e2e.DeriveRoutingToken(d.connectCode)
-	if err != nil {
-		return err
-	}
-	muxClient, err := relayclient.NewHostMuxClient(relayclient.HostMuxOptions{
-		RelayURL:     d.state.RelayURL,
-		RoutingToken: roomToken,
-		AuthToken:    d.opts.RelayAuthToken,
-		Handlers: relayclient.HostMuxHandlers{
-			OnDisconnected: d.onRelayDisconnected,
-			OnClientOpen:   d.onRelayClientOpen,
-			OnClientData:   d.onRelayClientData,
-			OnClientClose:  d.onRelayClientClose,
-		},
-	})
-	if err != nil {
-		return err
-	}
-	d.relayMux = muxClient
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		if err := muxClient.Run(d.ctx); err != nil && !errors.Is(err, context.Canceled) {
-			d.log.Warn("relay host connection stopped", "err", err)
-		}
-	}()
-	return nil
-}
-
 // LocalURL returns the loopback WebSocket endpoint (ws://127.0.0.1:<port>/ws).
 func (d *Daemon) LocalURL() string { return d.localURL }
 
@@ -319,8 +311,14 @@ func (d *Daemon) LANURL() string { return d.lanURL }
 // BridgeSocketPath returns the listening bridge.sock path.
 func (d *Daemon) BridgeSocketPath() string { return d.bridge.SocketPath() }
 
-// StateSnapshot returns the daemon's current State.
-func (d *Daemon) StateSnapshot() State { return d.state }
+// StateSnapshot returns a copy of the daemon's current State.
+func (d *Daemon) StateSnapshot() State {
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
+	cp := d.state
+	cp.Tokens = append([]ScopedToken(nil), d.state.Tokens...)
+	return cp
+}
 
 func (d *Daemon) closeAllClients() {
 	d.clientsMu.Lock()
@@ -340,9 +338,10 @@ func (d *Daemon) Close() error {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	// Close active client sessions first so direct WS peers get clean close frames
-	// before listener teardown and root context cancellation.
+	// Close active client sessions and relay rooms before teardown/wg.Wait so
+	// concurrent syncRelayRooms cannot call wg.Add(1) during shutdown.
 	d.closeAllClients()
+	d.closeRelayRooms()
 
 	if d.cancel != nil {
 		d.cancel()
@@ -358,6 +357,7 @@ func (d *Daemon) Close() error {
 	d.wg.Wait()
 	// Drain any straggler sessions accepted before listeners/relay stopped.
 	d.closeAllClients()
+	_ = d.audit.Close()
 	return nil
 }
 
@@ -374,7 +374,7 @@ func (d *Daemon) runHCWatchLoop() {
 		d.hcOnline.Store(true)
 		d.replaceTerminals(terms)
 		d.broadcastEvent("hc.status", map[string]any{"connected": true})
-		d.broadcastEvent("sessions.snapshot", map[string]any{"sessions": d.buildSessionsSnapshot()})
+		d.broadcastSessionsSnapshot()
 
 		for ev := range events {
 			d.applyHCEvent(ev)
@@ -404,24 +404,31 @@ func (d *Daemon) replaceTerminals(terms []hcclient.Terminal) {
 		d.terminals[t.Address] = t
 	}
 	d.projMu.Unlock()
+	d.pruneSessionOwners(terms)
 }
 
 func (d *Daemon) applyHCEvent(ev hcclient.EventNotification) {
 	switch ev.Kind {
 	case "missed":
 		d.replaceTerminals(ev.Terminals)
-		d.broadcastEvent("sessions.snapshot", map[string]any{"sessions": d.buildSessionsSnapshot()})
+		d.broadcastSessionsSnapshot()
 	case "removed":
 		if ev.Terminal == nil {
 			return
 		}
 		addr := ev.Terminal.Address
 		d.projMu.Lock()
+		prev := d.terminals[addr]
 		delete(d.terminals, addr)
 		d.projMu.Unlock()
 		key := "hc:" + addr
+		d.clearSessionOwner(key)
+		removedCwd := prev.Cwd
+		if strings.TrimSpace(removedCwd) == "" {
+			removedCwd = ev.Terminal.Cwd
+		}
 		if _, hasTea := d.bridge.Get(key); !hasTea {
-			d.broadcastEvent("session.removed", map[string]any{"sessionId": key})
+			d.broadcastScopedEvent("session.removed", removedCwd, map[string]any{"sessionId": key})
 		} else {
 			d.broadcastUpsert(key)
 		}

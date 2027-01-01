@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
+	"github.com/futuretea/tea-hc/internal/daemon/fileops"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/proto"
 	"github.com/futuretea/tea-hc/internal/transcript"
@@ -17,6 +19,7 @@ const maxPTYChunkSize = 32 * 1024
 type rpcHandler func(ctx context.Context, cs *clientSession, params json.RawMessage) (any, func(ok bool), *proto.RPCError)
 
 func (d *Daemon) handleRPC(cs *clientSession, req proto.Envelope) {
+	start := time.Now()
 	parentCtx := cs.ctx
 	if parentCtx == nil {
 		parentCtx = d.ctx
@@ -24,36 +27,57 @@ func (d *Daemon) handleRPC(cs *clientSession, req proto.Envelope) {
 	ctx, cancel := context.WithTimeout(parentCtx, rpcTimeoutFor(req.Method, req.Params))
 	defer cancel()
 
-	res, postSend, rpcErr := d.dispatchRPC(ctx, cs, req.Method, req.Params)
-	resp := proto.Envelope{
-		Type: "res",
-		ID:   req.ID,
+	res, postSend, rpcErr, expired := d.executeRPC(ctx, cs, req)
+	d.audit.Record(buildAuditEntry(cs, req.Method, req.Params, rpcErr, time.Since(start)))
+
+	resp := buildRPCResponse(req.ID, res, rpcErr)
+	ok := d.sendRPCResponse(cs, req.ID, resp)
+	if postSend != nil {
+		postSend(ok)
 	}
+	if expired {
+		d.removeClientSessionIfSame(cs.id, cs)
+	}
+}
+
+func (d *Daemon) executeRPC(ctx context.Context, cs *clientSession, req proto.Envelope) (any, func(bool), *proto.RPCError, bool) {
+	if rpcErr := validateStrictRPCParams(req.Params); rpcErr != nil {
+		return nil, nil, rpcErr, false
+	}
+	if rpcErr, expired := d.authorizeRPC(cs, req.Method, req.Params); rpcErr != nil {
+		return nil, nil, rpcErr, expired
+	}
+	res, postSend, rpcErr := d.dispatchRPC(ctx, cs, req.Method, req.Params)
+	return res, postSend, rpcErr, false
+}
+
+func buildRPCResponse(reqID string, res any, rpcErr *proto.RPCError) proto.Envelope {
+	resp := proto.Envelope{Type: "res", ID: reqID}
 	if rpcErr != nil {
 		resp.Error = rpcErr
-	} else {
-		raw, _ := json.Marshal(res)
-		resp.Result = raw
+		return resp
 	}
-	if err := cs.sendJSON(d.ctx, resp); err != nil {
-		if errors.Is(err, e2e.ErrFrameTooLarge) {
-			_ = cs.sendJSON(d.ctx, proto.Envelope{
-				Type: "res",
-				ID:   req.ID,
-				Error: &proto.RPCError{
-					Code:    "response_too_large",
-					Message: "response exceeded E2E frame size limit",
-				},
-			})
-		}
-		if postSend != nil {
-			postSend(false)
-		}
-		return
+	raw, _ := json.Marshal(res)
+	resp.Result = raw
+	return resp
+}
+
+func (d *Daemon) sendRPCResponse(cs *clientSession, reqID string, resp proto.Envelope) bool {
+	err := cs.sendJSON(d.ctx, resp)
+	if err == nil {
+		return true
 	}
-	if postSend != nil {
-		postSend(true)
+	if errors.Is(err, e2e.ErrFrameTooLarge) {
+		_ = cs.sendJSON(d.ctx, proto.Envelope{
+			Type: "res",
+			ID:   reqID,
+			Error: &proto.RPCError{
+				Code:    "response_too_large",
+				Message: "response exceeded E2E frame size limit",
+			},
+		})
 	}
+	return false
 }
 
 func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method string, params json.RawMessage) (any, func(ok bool), *proto.RPCError) {
@@ -78,6 +102,12 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 		"terminal.keys":        d.rpcTerminalKeys,
 		"terminal.interrupt":   d.rpcTerminalInterrupt,
 		"terminal.wait":        d.rpcTerminalWait,
+		"file.stat":            d.rpcFileStat,
+		"file.get":             d.rpcFileGet,
+		"file.put":             d.rpcFilePut,
+		"token.create":         d.rpcTokenCreate,
+		"token.list":           d.rpcTokenList,
+		"token.revoke":         d.rpcTokenRevoke,
 	}
 	h, ok := handlers[method]
 	if !ok {
@@ -86,8 +116,8 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 	return h(ctx, cs, params)
 }
 
-func (d *Daemon) rpcHostInfo(_ context.Context, _ *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
-	items := d.buildSessionsSnapshot()
+func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
+	items := filterSessionsForPolicy(d.buildSessionsSnapshot(), cs.policy)
 	teaCount := 0
 	for _, it := range items {
 		if it.TeaBound {
@@ -101,14 +131,34 @@ func (d *Daemon) rpcHostInfo(_ context.Context, _ *clientSession, _ json.RawMess
 		TeaCount:      teaCount,
 		TerminalCount: len(items),
 		Version:       daemonVersion,
+		Role:          cs.policy.Role,
+		TokenID:       cs.policy.TokenID,
+		Capabilities:  cs.policy.Capabilities(),
+		AllowedRoots:  append([]string(nil), cs.policy.AllowedRoots...),
 	}, nil, nil
 }
 
-func (d *Daemon) rpcSessionsList(_ context.Context, _ *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
-	return map[string]any{"sessions": d.buildSessionsSnapshot()}, nil, nil
+func (d *Daemon) rpcSessionsList(_ context.Context, cs *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
+	return map[string]any{"sessions": filterSessionsForPolicy(d.buildSessionsSnapshot(), cs.policy)}, nil, nil
 }
 
-func (d *Daemon) rpcSessionCreate(ctx context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
+func filterSessionsForPolicy(items []proto.SessionItem, p ClientPolicy) []proto.SessionItem {
+	if len(p.AllowedRoots) == 0 {
+		return items
+	}
+	out := make([]proto.SessionItem, 0, len(items))
+	for _, it := range items {
+		if strings.TrimSpace(it.Cwd) == "" {
+			continue
+		}
+		if _, err := fileops.ResolvePath(it.Cwd, p.AllowedRoots); err == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) rpcSessionCreate(ctx context.Context, cs *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
 	var p proto.SessionCreateParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
@@ -124,9 +174,10 @@ func (d *Daemon) rpcSessionCreate(ctx context.Context, _ *clientSession, params 
 	d.projMu.Lock()
 	d.terminals[term.Address] = term
 	d.projMu.Unlock()
+	d.setSessionOwner("hc:"+term.Address, cs.policy.TokenID)
 	item := d.buildSingleSession("hc:" + term.Address)
 	if item != nil {
-		d.broadcastEvent("session.upsert", item)
+		d.broadcastScopedEvent("session.upsert", item.Cwd, item)
 	}
 	return map[string]any{"session": item, "terminal": term}, nil, nil
 }

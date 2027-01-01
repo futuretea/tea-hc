@@ -97,12 +97,14 @@ func TestHeadlessCLIHerdrOnlyViaRelayE2E(t *testing.T) {
 		_ = stopHC.Run()
 	})
 
-	// 4. Start headless tea-hc daemon connected to relay.
+	// 4. Start headless tea-hc daemon connected to relay with audit log enabled.
 	relayWS := "ws://" + relayAddr
+	auditPath := filepath.Join(rootDir, "audit.jsonl")
 	daemonCmd := exec.Command(headlessBin, "daemon",
 		"-state", daemonState,
 		"-bridge-sock", bridgeSock,
 		"-hc-sock", hcSocket,
+		"-audit-log", auditPath,
 		"-relay", relayWS,
 		"-relay-token", relayToken,
 	)
@@ -197,5 +199,114 @@ func TestHeadlessCLIHerdrOnlyViaRelayE2E(t *testing.T) {
 	code, _, errStr = runClient("kill", termID, "--yes")
 	if code != 0 {
 		t.Fatalf("kill failed: code=%d err=%q", code, errStr)
+	}
+
+	// 8. Phase 2 E2E over real tea-relay: issue a live scoped agent token (--root sandbox --no-exec),
+	// connect over relay with ONLY the scoped URI, verify exec denied, cp inside sandbox succeeds,
+	// cp outside sandbox denied, audit log records without secrets, and live revoke blocks reconnect!
+	sandboxDir := filepath.Join(rootDir, "sandbox")
+	_ = os.MkdirAll(sandboxDir, 0o700)
+	tokCmd := exec.Command(headlessBin, "token", "create",
+		"--state", daemonState,
+		"--label", "e2e-agent",
+		"--role", "agent",
+		"--root", sandboxDir,
+		"--no-exec",
+		"--ttl", "1h",
+		"--json",
+	)
+	tokOut, err := tokCmd.Output()
+	if err != nil {
+		t.Fatalf("token create failed: %v", err)
+	}
+	var tokRes struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+		PairingURI string `json:"pairingUri"`
+	}
+	if err := json.Unmarshal(tokOut, &tokRes); err != nil || tokRes.PairingURI == "" {
+		t.Fatalf("unexpected token create JSON: %s", tokOut)
+	}
+
+	scopedEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + emptyHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(emptyHome, "cfg"),
+		"XDG_STATE_HOME=" + filepath.Join(emptyHome, "state"),
+		"TEA_HC_PAIR_URI=" + tokRes.PairingURI,
+	}
+	runScoped := func(args ...string) (int, string, string) {
+		cmd := exec.Command(headlessBin, args...)
+		cmd.Env = scopedEnv
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("runScoped %v: %v", args, err)
+			}
+		}
+		return code, stdout.String(), stderr.String()
+	}
+
+	// Wait briefly for the live-created scoped token room to register on tea-relay.
+	var scopedInfo map[string]any
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		c, o, _ := runScoped("info", "--json")
+		if c == 0 && json.Unmarshal([]byte(o), &scopedInfo) == nil && scopedInfo["role"] == "agent" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if scopedInfo["role"] != "agent" {
+		t.Fatalf("scoped token did not connect over relay: %+v", scopedInfo)
+	}
+
+	// exec must be forbidden for --no-exec agent token.
+	if c, _, e := runScoped("exec", "--cwd", sandboxDir, "--", "/bin/echo", "nope"); c == 0 || !strings.Contains(e, "permission denied") {
+		t.Fatalf("expected forbidden exec for --no-exec agent token, got code=%d err=%q", c, e)
+	}
+
+	// cp upload + download inside sandboxDir succeeds; outside sandboxDir is forbidden.
+	localSrc := filepath.Join(rootDir, "src.txt")
+	localDst := filepath.Join(rootDir, "dst.txt")
+	remoteTarget := filepath.Join(sandboxDir, "hello.txt")
+	_ = os.WriteFile(localSrc, []byte("phase2-e2e-payload\n"), 0o600)
+	if c, _, e := runScoped("cp", localSrc, ":"+remoteTarget); c != 0 {
+		t.Fatalf("scoped cp upload failed: code=%d err=%q", c, e)
+	}
+	if c, _, e := runScoped("cp", ":"+remoteTarget, localDst); c != 0 {
+		t.Fatalf("scoped cp download failed: code=%d err=%q", c, e)
+	}
+	gotPayload, _ := os.ReadFile(localDst)
+	if string(gotPayload) != "phase2-e2e-payload\n" {
+		t.Fatalf("scoped cp payload mismatch: %q", gotPayload)
+	}
+	if c, _, e := runScoped("cp", ":"+daemonState, filepath.Join(rootDir, "stolen.json")); c == 0 || !strings.Contains(e, "permission denied") {
+		t.Fatalf("expected forbidden cp outside allowedRoots, got code=%d err=%q", c, e)
+	}
+
+	// Live revoke immediately blocks further scoped connections over relay.
+	if out, err := exec.Command(headlessBin, "token", "revoke", "--state", daemonState, tokRes.Token.ID, "--yes").CombinedOutput(); err != nil {
+		t.Fatalf("token revoke failed: %v\n%s", err, out)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if c, _, _ := runScoped("info", "--json"); c == 0 {
+		t.Fatalf("expected revoked scoped token to fail")
+	}
+
+	// Audit log exists with 0600 permissions, contains entries, and leaks no secrets.
+	if infoStat, err := os.Lstat(auditPath); err != nil || infoStat.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 audit log, got err=%v stat=%v", err, infoStat)
+	}
+	auditRaw, _ := os.ReadFile(auditPath)
+	if !strings.Contains(string(auditRaw), `"method":"file.put"`) || strings.Contains(string(auditRaw), tokRes.PairingURI) {
+		t.Fatalf("audit log verification failed: %s", auditRaw)
 	}
 }

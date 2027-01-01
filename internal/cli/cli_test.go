@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -373,5 +374,77 @@ func TestCLIFlagParsingAndEdgeCases(t *testing.T) {
 	}
 	if code, _, errStr := runCLI([]string{"keys", "hc:work", "--", "ctrl+c"}, ioCfg); code != 0 || len(hc.lastKeys) != 1 || hc.lastKeys[0] != "ctrl+c" {
 		t.Fatalf("expected keys with -- to strip separator, got code=%d err=%q keys=%v", code, errStr, hc.lastKeys)
+	}
+}
+
+func TestCLITokenAndCopyRoundTrip(t *testing.T) {
+	hc := &cliTestHC{}
+	_, statePath := startTestDaemon(t, hc)
+	workDir := t.TempDir()
+	ioCfg := cli.IO{DaemonStatePath: statePath, ProfilesPath: filepath.Join(t.TempDir(), "hosts.json")}
+
+	// 1. Create scoped token, list redacted, and revoke with --yes.
+	code, out, errStr := runCLI([]string{"token", "create", "--label", "chatgpt", "--role", "agent", "--root", workDir, "--no-exec", "--ttl", "1h", "--json"}, ioCfg)
+	if code != 0 || !strings.Contains(out, `"label":"chatgpt"`) || !strings.Contains(out, `"allowExec":false`) {
+		t.Fatalf("token create failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+	var created struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+	}
+	_ = json.Unmarshal([]byte(out), &created)
+	if created.Token.ID == "" {
+		t.Fatalf("missing token id: %s", out)
+	}
+	code, out, _ = runCLI([]string{"token", "ls", "--json"}, ioCfg)
+	if code != 0 || !strings.Contains(out, created.Token.ID) || strings.Contains(out, "connectCode") {
+		t.Fatalf("token ls failed or leaked secret: code=%d out=%q", code, out)
+	}
+	if code, _, _ := runCLI([]string{"token", "revoke", created.Token.ID}, ioCfg); code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for token revoke without --yes, got %d", code)
+	}
+	if code, _, errStr := runCLI([]string{"token", "revoke", created.Token.ID, "--yes"}, ioCfg); code != 0 {
+		t.Fatalf("token revoke --yes failed: code=%d err=%q", code, errStr)
+	}
+
+	// 2. cp upload + download round-trip with SHA-256 verification and overwrite guard.
+	srcFile := filepath.Join(t.TempDir(), "local.txt")
+	dstRemote := filepath.Join(workDir, "remote.txt")
+	dstLocal := filepath.Join(t.TempDir(), "downloaded.txt")
+	_ = os.WriteFile(srcFile, []byte("hello-cp-phase2\n"), 0o600)
+
+	if code, out, errStr := runCLI([]string{"cp", srcFile, ":" + dstRemote, "--json"}, ioCfg); code != 0 || !strings.Contains(out, `"direction":"upload"`) {
+		t.Fatalf("cp upload failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+	if code, _, _ := runCLI([]string{"cp", srcFile, ":" + dstRemote}, ioCfg); code != cli.ExitError {
+		t.Fatalf("expected error on duplicate remote upload without --overwrite, got %d", code)
+	}
+	if code, out, errStr := runCLI([]string{"cp", ":" + dstRemote, dstLocal, "--json"}, ioCfg); code != 0 || !strings.Contains(out, `"direction":"download"`) {
+		t.Fatalf("cp download failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+	got, err := os.ReadFile(dstLocal)
+	if err != nil || string(got) != "hello-cp-phase2\n" {
+		t.Fatalf("downloaded file mismatch: err=%v got=%q", err, got)
+	}
+
+	// P1-10: Explicit --host on token commands must NOT fall back to local daemon.json.
+	if code, _, errStr := runCLI([]string{"--host", "nonexistent-prod", "token", "ls"}, ioCfg); code != cli.ExitUsage || !strings.Contains(errStr, "not found") {
+		t.Fatalf("expected ExitUsage for --host nonexistent-prod token ls, got code=%d err=%q", code, errStr)
+	}
+	if code, _, _ := runCLI([]string{"--host", "local", "token", "ls", "--state", statePath}, ioCfg); code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage when combining --host and --state, got %d", code)
+	}
+	if code, out, errStr := runCLI([]string{"--host", "local", "token", "ls", "--json"}, ioCfg); code != 0 || !strings.Contains(out, `"tokens"`) {
+		t.Fatalf("expected explicit --host local token ls to work over RPC, got code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// P2-13: Local FIFO upload must fail immediately with ExitUsage without blocking.
+	fifoSrc := filepath.Join(t.TempDir(), "local.fifo")
+	if err := syscall.Mkfifo(fifoSrc, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	if code, _, _ := runCLI([]string{"cp", fifoSrc, ":" + filepath.Join(workDir, "from-fifo.txt")}, ioCfg); code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for FIFO upload, got %d", code)
 	}
 }

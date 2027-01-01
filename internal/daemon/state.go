@@ -8,19 +8,65 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/futuretea/tea-hc/internal/daemon/fileops"
+	"github.com/futuretea/tea-hc/internal/proto"
 	"github.com/futuretea/tea-relay/pkg/e2e"
+)
+
+const (
+	MaxScopedTokens = 8
+	RoleAdmin       = "admin"
+	RoleAgent       = "agent"
+	RoleReadOnly    = "readonly"
 )
 
 var ErrSymlinkRefused = errors.New("daemon: refusing to read or write through symlink")
 
-// State persists the host daemon identity and pairing secret across restarts (0600).
+// ScopedToken stores one named, revocable, role-scoped pairing credential in daemon.json.
+type ScopedToken struct {
+	ID           string   `json:"id"`
+	Label        string   `json:"label"`
+	ConnectCode  string   `json:"connectCode"`
+	Role         string   `json:"role"` // "readonly" | "agent" | "admin"
+	AllowedRoots []string `json:"allowedRoots,omitempty"`
+	AllowExec    bool     `json:"allowExec,omitempty"`
+	AllowApprove bool     `json:"allowApprove,omitempty"`
+	CreatedAt    string   `json:"createdAt"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+}
+
+// Summary returns the redacted public projection of a ScopedToken (no connectCode).
+func (t ScopedToken) Summary(now time.Time) proto.TokenSummary {
+	expired := false
+	if strings.TrimSpace(t.ExpiresAt) != "" {
+		exp, err := time.Parse(time.RFC3339, t.ExpiresAt)
+		if err != nil || !now.Before(exp) {
+			expired = true
+		}
+	}
+	return proto.TokenSummary{
+		ID:           t.ID,
+		Label:        t.Label,
+		Role:         t.Role,
+		AllowedRoots: append([]string(nil), t.AllowedRoots...),
+		AllowExec:    t.AllowExec,
+		AllowApprove: t.AllowApprove,
+		CreatedAt:    t.CreatedAt,
+		ExpiresAt:    t.ExpiresAt,
+		Expired:      expired,
+	}
+}
+
+// State persists the host daemon identity and pairing secrets across restarts (0600).
 type State struct {
-	HostID      string `json:"hostId"`
-	ConnectCode string `json:"connectCode"`
-	LocalURL    string `json:"localUrl,omitempty"`
-	RelayURL    string `json:"relayUrl,omitempty"`
-	LANURL      string `json:"lanUrl,omitempty"`
+	HostID      string        `json:"hostId"`
+	ConnectCode string        `json:"connectCode"`
+	LocalURL    string        `json:"localUrl,omitempty"`
+	RelayURL    string        `json:"relayUrl,omitempty"`
+	LANURL      string        `json:"lanUrl,omitempty"`
+	Tokens      []ScopedToken `json:"tokens,omitempty"`
 }
 
 // DefaultStatePath returns $XDG_STATE_HOME/tea-hc/daemon.json or ~/.local/state/tea-hc/daemon.json.
@@ -224,4 +270,108 @@ func RotateStateConnectCode(path string) (State, error) {
 		return State{}, err
 	}
 	return st, nil
+}
+
+func validateTokenRole(raw string) (string, error) {
+	role := strings.TrimSpace(raw)
+	if role == "" {
+		return RoleAgent, nil
+	}
+	if role != RoleReadOnly && role != RoleAgent && role != RoleAdmin {
+		return "", errors.New("role must be readonly, agent, or admin")
+	}
+	return role, nil
+}
+
+// BuildScopedToken validates parameters and creates a new ScopedToken without saving yet.
+func BuildScopedToken(p proto.TokenCreateParams, now time.Time) (ScopedToken, error) {
+	label := strings.TrimSpace(p.Label)
+	if label == "" {
+		return ScopedToken{}, errors.New("label required")
+	}
+	role, err := validateTokenRole(p.Role)
+	if err != nil {
+		return ScopedToken{}, err
+	}
+	roots, err := fileops.NormalizeRoots(p.AllowedRoots)
+	if err != nil {
+		return ScopedToken{}, err
+	}
+	if role == RoleAdmin && len(roots) > 0 {
+		return ScopedToken{}, errors.New("allowedRoots is not supported for admin role (use agent or readonly)")
+	}
+	if p.TTLSeconds < 0 {
+		return ScopedToken{}, errors.New("ttlSeconds must be >= 0")
+	}
+	return newScopedTokenRecord(label, role, roots, p, now)
+}
+
+func newScopedTokenRecord(label, role string, roots []string, p proto.TokenCreateParams, now time.Time) (ScopedToken, error) {
+	code, err := newEncodedConnectCode()
+	if err != nil {
+		return ScopedToken{}, err
+	}
+	var idBytes [6]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return ScopedToken{}, err
+	}
+	tok := ScopedToken{
+		ID:           "tok-" + hex.EncodeToString(idBytes[:]),
+		Label:        label,
+		ConnectCode:  code,
+		Role:         role,
+		AllowedRoots: roots,
+		AllowExec:    role == RoleAdmin || (role == RoleAgent && p.AllowExec),
+		AllowApprove: role == RoleAdmin || (role == RoleAgent && p.AllowApprove),
+		CreatedAt:    now.UTC().Format(time.RFC3339),
+	}
+	if p.TTLSeconds > 0 {
+		tok.ExpiresAt = now.UTC().Add(time.Duration(p.TTLSeconds) * time.Second).Format(time.RFC3339)
+	}
+	return tok, nil
+}
+
+// AddScopedTokenToState validates and persists a new ScopedToken to daemon.json.
+func AddScopedTokenToState(path string, p proto.TokenCreateParams) (ScopedToken, State, error) {
+	st, err := LoadOrCreateState(path)
+	if err != nil {
+		return ScopedToken{}, State{}, err
+	}
+	if len(st.Tokens) >= MaxScopedTokens {
+		return ScopedToken{}, State{}, errors.New("maximum scoped tokens reached (revoke unused tokens first)")
+	}
+	tok, err := BuildScopedToken(p, time.Now())
+	if err != nil {
+		return ScopedToken{}, State{}, err
+	}
+	st.Tokens = append(st.Tokens, tok)
+	if err := SaveState(path, st); err != nil {
+		return ScopedToken{}, State{}, err
+	}
+	return tok, st, nil
+}
+
+// RevokeScopedTokenFromState removes tokenID from daemon.json atomically.
+func RevokeScopedTokenFromState(path, tokenID string) (State, bool, error) {
+	st, err := LoadState(path)
+	if err != nil {
+		return State{}, false, err
+	}
+	next := make([]ScopedToken, 0, len(st.Tokens))
+	found := false
+	for _, t := range st.Tokens {
+		if t.ID == tokenID {
+			found = true
+			continue
+		}
+		next = append(next, t)
+	}
+	if !found {
+		return st, false, nil
+	}
+	st.Tokens = next
+	if err := SaveState(path, st); err != nil {
+		return State{}, false, err
+	}
+	return st, true, nil
 }

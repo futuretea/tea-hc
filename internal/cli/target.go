@@ -225,6 +225,12 @@ func reportRPCError(stderr io.Writer, err error, secrets []string) int {
 		case "timeout":
 			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
 			return ExitPendingOrTimeout
+		case "token_expired":
+			fmt.Fprintf(stderr, "tea-hc: pairing token expired; create a fresh token with 'tea-hc token create'.\n")
+			return ExitAuth
+		case "forbidden":
+			fmt.Fprintf(stderr, "tea-hc: permission denied: %s\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitError
 		case "invalid_params":
 			fmt.Fprintf(stderr, "tea-hc: invalid request: %s\n", scrubSecrets(rpcErr.Message, secrets))
 			return ExitUsage

@@ -15,17 +15,17 @@ import (
 
 func (d *Daemon) onTeaBind(snap teabridge.SessionSnapshot) {
 	if item := d.buildSingleSession(snap.Key); item != nil {
-		d.broadcastEvent("session.upsert", item)
+		d.broadcastScopedEvent("session.upsert", item.Cwd, item)
 	}
 }
 
 func (d *Daemon) onTeaUnbind(key string) {
 	if item := d.buildSingleSession(key); item != nil {
 		// Terminal still exists in hc -> gracefully degrades to TerminalOnly.
-		d.broadcastEvent("session.upsert", item)
+		d.broadcastScopedEvent("session.upsert", item.Cwd, item)
 		return
 	}
-	d.broadcastEvent("session.removed", map[string]any{"sessionId": key})
+	d.broadcastScopedEvent("session.removed", "", map[string]any{"sessionId": key})
 }
 
 func (d *Daemon) onTeaEvent(ev teabridge.Event) {
@@ -64,12 +64,13 @@ func (d *Daemon) onTeaEvent(ev teabridge.Event) {
 
 func (d *Daemon) broadcastUpsert(key string) {
 	if item := d.buildSingleSession(key); item != nil {
-		d.broadcastEvent("session.upsert", item)
+		d.broadcastScopedEvent("session.upsert", item.Cwd, item)
 	}
 }
 
 func (d *Daemon) broadcastSessionPayload(eventName, sessionID string, payload json.RawMessage) {
-	d.broadcastEvent(eventName, map[string]any{
+	cwd, _ := d.lookupSessionCwd(sessionID)
+	d.broadcastScopedEvent(eventName, cwd, map[string]any{
 		"sessionId": sessionID,
 		"payload":   payload,
 	})
@@ -236,6 +237,62 @@ func applyTeaFields(item *proto.SessionItem, tea teabridge.SessionSnapshot) {
 	}
 }
 
+func (d *Daemon) snapshotClients() []*clientSession {
+	d.clientsMu.RLock()
+	targets := make([]*clientSession, 0, len(d.clients))
+	for _, cs := range d.clients {
+		targets = append(targets, cs)
+	}
+	d.clientsMu.RUnlock()
+	return targets
+}
+
+func (d *Daemon) broadcastSessionsSnapshot() {
+	items := d.buildSessionsSnapshot()
+	seq := d.eventSeq.Add(1)
+	now := time.Now()
+	for _, cs := range d.snapshotClients() {
+		if !d.isSessionAuthorized(cs, now) {
+			d.removeClientSessionIfSame(cs.id, cs)
+			continue
+		}
+		raw, err := json.Marshal(map[string]any{"sessions": filterSessionsForPolicy(items, cs.policy)})
+		if err != nil {
+			continue
+		}
+		_ = cs.sendJSON(d.ctx, proto.Envelope{
+			Type:  "evt",
+			Event: "sessions.snapshot",
+			Seq:   seq,
+			Data:  raw,
+		})
+	}
+}
+
+func (d *Daemon) broadcastScopedEvent(eventName, sessionCwd string, data any) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	env := proto.Envelope{
+		Type:  "evt",
+		Event: eventName,
+		Seq:   d.eventSeq.Add(1),
+		Data:  raw,
+	}
+	now := time.Now()
+	for _, cs := range d.snapshotClients() {
+		if !d.isSessionAuthorized(cs, now) {
+			d.removeClientSessionIfSame(cs.id, cs)
+			continue
+		}
+		if !cs.policy.AllowsCwd(sessionCwd) {
+			continue
+		}
+		_ = cs.sendJSON(d.ctx, env)
+	}
+}
+
 func (d *Daemon) broadcastEvent(eventName string, data any) {
 	raw, err := json.Marshal(data)
 	if err != nil {
@@ -247,14 +304,12 @@ func (d *Daemon) broadcastEvent(eventName string, data any) {
 		Seq:   d.eventSeq.Add(1),
 		Data:  raw,
 	}
-	d.clientsMu.RLock()
-	targets := make([]*clientSession, 0, len(d.clients))
-	for _, cs := range d.clients {
-		targets = append(targets, cs)
-	}
-	d.clientsMu.RUnlock()
-
-	for _, cs := range targets {
+	now := time.Now()
+	for _, cs := range d.snapshotClients() {
+		if !d.isSessionAuthorized(cs, now) {
+			d.removeClientSessionIfSame(cs.id, cs)
+			continue
+		}
 		_ = cs.sendJSON(d.ctx, env)
 	}
 }

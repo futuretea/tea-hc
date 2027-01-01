@@ -1,0 +1,390 @@
+package daemon_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
+	"github.com/futuretea/tea-hc/internal/daemon/fileops"
+	"github.com/futuretea/tea-hc/internal/hcclient"
+	"github.com/futuretea/tea-hc/internal/hostclient"
+	"github.com/futuretea/tea-hc/internal/proto"
+	"github.com/futuretea/tea-relay/pkg/e2e"
+)
+
+func TestDaemonScopedTokensPolicyRevocationFileTransferAndAudit(t *testing.T) {
+	dir := shortTempDir(t)
+	allowedDir := filepath.Join(dir, "work")
+	outsideDir := filepath.Join(dir, "outside")
+	_ = os.MkdirAll(allowedDir, 0o700)
+	_ = os.MkdirAll(outsideDir, 0o700)
+	_ = os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("nope"), 0o600)
+
+	tr := newTestRelay("tok")
+	relayHTTP := httptest.NewServer(tr)
+	defer relayHTTP.Close()
+	relayWS := "ws" + strings.TrimPrefix(relayHTTP.URL, "http")
+
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	auditLog, err := audit.NewFileLogger(auditPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+
+	fakeHC := &fakeHCBackend{
+		terms: []hcclient.Terminal{
+			{Address: "pre", Title: "existing", Cwd: allowedDir, Cols: 80, Rows: 24},
+			{Address: "ext", Title: "outside", Cwd: outsideDir, Cols: 80, Rows: 24},
+		},
+	}
+
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      fakeHC,
+		RelayURL:       relayWS,
+		RelayAuthToken: "tok",
+		AuditLogger:    auditLog,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	select {
+	case <-tr.hostReady:
+	case <-ctx.Done():
+		t.Fatalf("primary relay room did not connect")
+	}
+
+	// Admin connects locally.
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("admin DialOneShot: %v", err)
+	}
+	defer adminClient.Close()
+
+	// Create a scoped agent token restricted to allowedDir with allowExec=false, allowApprove=false.
+	rawTok, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label:        "chatgpt",
+		Role:         "agent",
+		AllowedRoots: []string{allowedDir},
+		AllowExec:    false,
+		AllowApprove: false,
+		TTLSeconds:   3600,
+	})
+	if err != nil {
+		t.Fatalf("token.create: %v", err)
+	}
+	var created proto.TokenCreateResult
+	if err := json.Unmarshal(rawTok, &created); err != nil || created.PairingURI == "" {
+		t.Fatalf("unexpected token.create result: %s", rawTok)
+	}
+
+	// Wait briefly for the new scoped token's relay room to register on testRelay.
+	agentProf, err := hostclient.ProfileFromPairingURI("agent", created.PairingURI)
+	if err != nil {
+		t.Fatalf("ProfileFromPairingURI: %v", err)
+	}
+	// Note: testRelay only holds one hostConn at a time; connect agent via direct WS with ?room=<routingToken>
+	// to test multi-token auth & policy simultaneously alongside admin!
+	agentProf.RelayURL = ""
+	agentProf.LocalURL = d.LocalURL() + "?room=" + mustRoutingToken(t, agentProf.ConnectCode)
+	agentClient, _, err := hostclient.DialOneShot(ctx, agentProf, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("agent DialOneShot: %v", err)
+	}
+	defer agentClient.Close()
+
+	// 1. host.info advertises role="agent" and omits "exec"/"approve"/"token.manage".
+	rawInfo, err := agentClient.Request(ctx, "host.info", nil)
+	if err != nil {
+		t.Fatalf("agent host.info: %v", err)
+	}
+	var info proto.HostInfo
+	_ = json.Unmarshal(rawInfo, &info)
+	if info.Role != "agent" || info.TokenID != created.Token.ID || info.TerminalCount != 1 {
+		t.Fatalf("unexpected scoped host.info (expected 1 visible terminal in allowedDir): %+v", info)
+	}
+
+	// 2. Policy enforcement: host.exec, interaction.respond, token.list, outside read, and killing pre-existing terminal are all forbidden.
+	assertForbidden := func(method string, params any) {
+		t.Helper()
+		_, err := agentClient.Request(ctx, method, params)
+		var re *hostclient.RPCError
+		if !errors.As(err, &re) || re.Code != "forbidden" {
+			t.Fatalf("expected forbidden for %s, got %v", method, err)
+		}
+	}
+	assertForbidden("host.exec", proto.HostExecParams{Argv: []string{"uname"}, Cwd: allowedDir})
+	assertForbidden("interaction.respond", proto.InteractionRespondParams{SessionID: "hc:pre", RequestID: "r1", Response: json.RawMessage(`{"approved":true}`)})
+	assertForbidden("token.list", nil)
+	assertForbidden("terminal.read", proto.TerminalReadParams{SessionID: "hc:ext"})
+	assertForbidden("session.kill", proto.SessionIDParams{SessionID: "hc:pre"})
+	assertForbidden("file.stat", proto.FileStatParams{Path: filepath.Join(outsideDir, "secret.txt")})
+
+	// 3. Agent can create & kill its OWN terminal inside allowedDir, and transfer chunked files inside allowedDir.
+	if _, err := agentClient.Request(ctx, "session.create", proto.SessionCreateParams{Kind: "shell", Cwd: allowedDir}); err != nil {
+		t.Fatalf("agent session.create inside allowedDir: %v", err)
+	}
+	if _, err := agentClient.Request(ctx, "session.kill", proto.SessionIDParams{SessionID: "hc:t9"}); err != nil {
+		t.Fatalf("agent session.kill own terminal: %v", err)
+	}
+
+	data := bytes.Repeat([]byte("chunk-data-0123456789\n"), 40000)
+	sum := sha256.Sum256(data)
+	wantSHA := hex.EncodeToString(sum[:])
+	remoteFile := filepath.Join(allowedDir, "upload.bin")
+	var upID string
+	for off := 0; off < len(data); off += fileops.MaxChunkBytes {
+		end := min(off+fileops.MaxChunkBytes, len(data))
+		raw, err := agentClient.Request(ctx, "file.put", proto.FilePutParams{
+			UploadID:       upID,
+			Path:           remoteFile,
+			Offset:         int64(off),
+			DataBase64:     base64.StdEncoding.EncodeToString(data[off:end]),
+			Final:          end == len(data),
+			ExpectedSHA256: wantSHA,
+		})
+		if err != nil {
+			t.Fatalf("file.put offset=%d: %v", off, err)
+		}
+		var pr proto.FilePutResult
+		_ = json.Unmarshal(raw, &pr)
+		upID = pr.UploadID
+	}
+	rawGet, err := agentClient.Request(ctx, "file.get", proto.FileGetParams{Path: remoteFile, Offset: 0, Length: 16})
+	if err != nil || !strings.Contains(string(rawGet), base64.StdEncoding.EncodeToString(data[:16])) {
+		t.Fatalf("file.get failed: err=%v raw=%s", err, rawGet)
+	}
+
+	// 4. Live revocation immediately disconnects agentClient and blocks new connections.
+	if _, err := adminClient.Request(ctx, "token.revoke", proto.TokenRevokeParams{TokenID: created.Token.ID}); err != nil {
+		t.Fatalf("token.revoke: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := agentClient.Request(ctx, "host.info", nil); err == nil {
+		t.Fatalf("expected revoked agent session to be disconnected")
+	}
+	if _, _, err := hostclient.DialOneShot(ctx, agentProf, hostclient.ClientOptions{}); err == nil {
+		t.Fatalf("expected revoked token dial to fail")
+	}
+
+	// 5. Audit log recorded operations without leaking connectCode.
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	auditText := string(rawAudit)
+	if !strings.Contains(auditText, `"method":"token.revoke"`) || !strings.Contains(auditText, `"errorCode":"forbidden"`) {
+		t.Fatalf("expected token.revoke and forbidden entries in audit log:\n%s", auditText)
+	}
+	if strings.Contains(auditText, agentProf.ConnectCode) || strings.Contains(auditText, d.StateSnapshot().ConnectCode) {
+		t.Fatalf("audit log leaked connectCode!")
+	}
+}
+
+func TestDaemonPhase2SecurityRegressions(t *testing.T) {
+	dir := shortTempDir(t)
+	allowedDir := filepath.Join(dir, "allowed")
+	outsideDir := filepath.Join(dir, "outside")
+	_ = os.MkdirAll(allowedDir, 0o700)
+	_ = os.MkdirAll(outsideDir, 0o700)
+
+	dupName := "shared"
+	fakeHC := &fakeHCBackend{
+		terms: []hcclient.Terminal{
+			{Address: "in1", Title: "in", Name: &dupName, Cwd: allowedDir, Cols: 80, Rows: 24},
+			{Address: "out1", Title: "out", Name: &dupName, Cwd: outsideDir, Cols: 80, Rows: 24},
+		},
+	}
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      fakeHC,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	// P1-8: Admin role with allowedRoots must be rejected at creation time.
+	if _, err := daemon.BuildScopedToken(proto.TokenCreateParams{
+		Label:        "bad-admin",
+		Role:         daemon.RoleAdmin,
+		AllowedRoots: []string{allowedDir},
+	}, time.Now()); err == nil {
+		t.Fatalf("expected error for RoleAdmin with AllowedRoots")
+	}
+
+	// P2-13: Corrupt non-empty ExpiresAt must fail closed as expired.
+	badExp := daemon.PolicyFromScopedToken(daemon.ScopedToken{
+		ID:        "tok-bad",
+		Role:      daemon.RoleAgent,
+		ExpiresAt: "not-a-timestamp",
+	}, false)
+	if !badExp.IsExpired(time.Now()) {
+		t.Fatalf("expected unparseable ExpiresAt to fail closed as expired")
+	}
+
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("admin DialOneShot: %v", err)
+	}
+	defer adminClient.Close()
+
+	// Create an agent token WITH allowApprove=true + allowedRoots=[allowedDir] to test P0-1, P0-2, P0-3, P1-8.
+	rawTok, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label:        "scoped-approver",
+		Role:         "agent",
+		AllowedRoots: []string{allowedDir},
+		AllowExec:    true,
+		AllowApprove: true,
+	})
+	if err != nil {
+		t.Fatalf("token.create: %v", err)
+	}
+	var created proto.TokenCreateResult
+	_ = json.Unmarshal(rawTok, &created)
+	snap := d.StateSnapshot()
+	var tokCode string
+	for _, tk := range snap.Tokens {
+		if tk.ID == created.Token.ID {
+			tokCode = tk.ConnectCode
+		}
+	}
+
+	agentClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "scoped",
+		LocalURL:    d.LocalURL() + "?room=" + mustRoutingToken(t, tokCode),
+		ConnectCode: tokCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("scoped DialOneShot: %v", err)
+	}
+	defer agentClient.Close()
+
+	assertCode := func(method string, rawParams json.RawMessage, want string) {
+		t.Helper()
+		_, err := agentClient.Request(ctx, method, rawParams)
+		var re *hostclient.RPCError
+		if !errors.As(err, &re) || re.Code != want {
+			t.Fatalf("expected %s for %s(%s), got %v", want, method, rawParams, err)
+		}
+	}
+
+	// P0-1: Case-variant key, duplicate case-variant key, and missing sessionId must all be rejected!
+	assertCode("terminal.read", json.RawMessage(`{"SessionID":"hc:out1"}`), "forbidden")
+	assertCode("terminal.read", json.RawMessage(`{"sessionId":"hc:in1","SessionID":"hc:out1"}`), "invalid_params")
+	assertCode("host.exec", json.RawMessage(`{"argv":["true"],"cwd":"`+allowedDir+`","CWD":"`+outsideDir+`"}`), "invalid_params")
+	assertCode("terminal.read", json.RawMessage(`{}`), "invalid_params")
+
+	// P0-3: interaction.respond targeting outside allowedRoots must be forbidden even with allowApprove=true.
+	assertCode("interaction.respond", json.RawMessage(`{"sessionId":"hc:out1","requestId":"r1","response":{"ok":true}}`), "forbidden")
+
+	// P1-8: Ambiguous terminal name ("shared" matches both in1 and out1) must fail closed.
+	assertCode("terminal.read", json.RawMessage(`{"sessionId":"hc:shared"}`), "forbidden")
+
+	// P0-2: Creating an outside terminal via admin must NOT leak session.upsert to scoped agentClient!
+	if _, err := adminClient.Request(ctx, "session.create", proto.SessionCreateParams{Kind: "shell", Cwd: outsideDir}); err != nil {
+		t.Fatalf("admin session.create outside: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	var receivedEvents []hostclient.Event
+	for {
+		select {
+		case ev := <-agentClient.Events():
+			receivedEvents = append(receivedEvents, ev)
+		default:
+			goto checkedEvents
+		}
+	}
+checkedEvents:
+	for _, ev := range receivedEvents {
+		if strings.Contains(string(ev.Data), outsideDir) {
+			t.Fatalf("P0-2 leak: scoped client received outsideDir event %s: %s", ev.Event, ev.Data)
+		}
+	}
+
+	// P1-5: Short-TTL token must be actively disconnected by expiry timer even without sending RPCs.
+	rawShort, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label:      "ephemeral",
+		Role:       "agent",
+		TTLSeconds: 1,
+	})
+	if err != nil {
+		t.Fatalf("token.create short ttl: %v", err)
+	}
+	var shortRes proto.TokenCreateResult
+	_ = json.Unmarshal(rawShort, &shortRes)
+	snap = d.StateSnapshot()
+	var shortCode string
+	for _, tk := range snap.Tokens {
+		if tk.ID == shortRes.Token.ID {
+			shortCode = tk.ConnectCode
+		}
+	}
+	shortClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "short",
+		LocalURL:    d.LocalURL() + "?room=" + mustRoutingToken(t, shortCode),
+		ConnectCode: shortCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("short DialOneShot: %v", err)
+	}
+	defer shortClient.Close()
+	if _, err := shortClient.Request(ctx, "host.info", nil); err != nil {
+		t.Fatalf("short host.info before expiry: %v", err)
+	}
+	time.Sleep(1250 * time.Millisecond)
+	if _, err := shortClient.Request(ctx, "host.info", nil); err == nil {
+		t.Fatalf("expected expired short-TTL session to be disconnected")
+	}
+}
+
+func mustRoutingToken(t *testing.T, encodedCode string) string {
+	t.Helper()
+	raw, err := e2e.DecodeConnectCode(encodedCode)
+	if err != nil {
+		t.Fatalf("decode code: %v", err)
+	}
+	rt, err := e2e.DeriveRoutingToken(raw)
+	if err != nil {
+		t.Fatalf("derive routing token: %v", err)
+	}
+	return rt
+}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/futuretea/tea-hc/internal/cli/mcp"
 	"github.com/futuretea/tea-hc/internal/daemon"
 	"github.com/futuretea/tea-hc/internal/hostclient"
 )
@@ -114,6 +115,9 @@ func commandTable() map[string]cmdHandler {
 		"--version": func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdVersion(g, a, s) },
 		"info":      cmdInfo,
 		"doctor":    cmdDoctor,
+		"token":     cmdToken,
+		"cp":        cmdCopy,
+		"mcp":       cmdMCP,
 		"hosts":     func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdHosts(g, a, s) },
 		"host":      func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdHost(g, a, s) },
 		"ls":        cmdList,
@@ -244,6 +248,40 @@ func cmdVersion(g globalOpts, args []string, stdio IO) int {
 		})
 	}
 	fmt.Fprintf(stdio.Stdout, "tea-hc %s (%s)\n", stdio.Version, stdio.BuildVariant)
+	return ExitOK
+}
+
+func cmdMCP(ctx context.Context, g globalOpts, args []string, stdio IO) int {
+	if hasHelpFlag(args) {
+		fmt.Fprint(stdio.Stdout, subcommandHelp["mcp"])
+		return ExitOK
+	}
+	fs := newSubFlagSet("mcp", &g, stdio.Stderr)
+	pos, err := parseFlexFlags(fs, args)
+	if err != nil || len(pos) > 0 {
+		if err == nil {
+			fmt.Fprintf(stdio.Stderr, "tea-hc mcp: unexpected argument %q\n", pos[0])
+		}
+		return ExitUsage
+	}
+	if g.URIStdin {
+		fmt.Fprintln(stdio.Stderr, "tea-hc mcp: --uri-stdin cannot be used because stdin carries MCP JSON-RPC; use TEA_HC_PAIR_URI or --host")
+		return ExitUsage
+	}
+	prof, secrets, code, err := resolveTarget(stdio, g)
+	if err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc mcp: %s\n", scrubSecrets(err.Error(), secrets))
+		return code
+	}
+	srv := mcp.NewServer(prof, stdio.Version, stdio.Stdin, stdio.Stdout, stdio.Stderr)
+	srv.SetSecrets(secrets)
+	if g.Timeout > 0 {
+		srv.SetTimeout(g.Timeout)
+	}
+	if err := srv.Run(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc mcp: %s\n", scrubSecrets(err.Error(), secrets))
+		return ExitError
+	}
 	return ExitOK
 }
 

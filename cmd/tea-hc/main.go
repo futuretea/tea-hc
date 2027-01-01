@@ -15,6 +15,7 @@ import (
 
 	"github.com/futuretea/tea-hc/internal/cli"
 	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/notify"
 	"github.com/futuretea/tea-relay/pkg/e2e"
 )
@@ -57,6 +58,7 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
 	disableExec := fs.Bool("disable-exec", false, "disable remote host.exec (hc machine.exec) RPC")
+	auditLogPath := fs.String("audit-log", audit.DefaultLogPath(), "0600 JSONL audit log path (empty disables audit logging)")
 	if err := fs.Parse(args); err != nil {
 		return daemon.Options{}, err
 	}
@@ -68,6 +70,14 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 			return daemon.Options{}, fmt.Errorf("invalid --notify-webhook: %w", err)
 		}
 		sink = ws
+	}
+	var auditLogger audit.Logger = audit.NoopLogger{}
+	if strings.TrimSpace(*auditLogPath) != "" {
+		al, err := audit.NewFileLogger(strings.TrimSpace(*auditLogPath), audit.DefaultMaxBytes, audit.DefaultBackups)
+		if err != nil {
+			return daemon.Options{}, fmt.Errorf("invalid --audit-log: %w", err)
+		}
+		auditLogger = al
 	}
 	return daemon.Options{
 		StatePath:       *statePath,
@@ -81,6 +91,7 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 		TeaBinary:       *teaBin,
 		DisableExec:     *disableExec,
 		NotifySink:      sink,
+		AuditLogger:     auditLogger,
 		Logger:          logger,
 	}, nil
 }

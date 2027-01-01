@@ -26,7 +26,7 @@ Operate a remote machine running `herdr` (`hc`) + `tea-hc daemon` (with `@future
    ```sh
    tea-hc doctor --json
    ```
-   - Exit `0`: relay `/healthz`, E2E handshake, and remote `hc` are healthy.
+   - Exit `0`: relay `/healthz`, E2E handshake, and remote `hc` are healthy. Check `tea-hc info --json` for your token's `role` (`admin`/`agent`/`readonly`), `capabilities`, and `allowedRoots` (when `allowedRoots` is set, always pass `--cwd` inside those roots).
    - Exit `3`: pairing code invalid or rotated—ask the user for a fresh `tea-hc pair` URI.
    - Exit `1`: inspect the `checks` array (`relay_healthz` = container cannot reach relay `wss://443`; `e2e_connect` `close 4004` = remote `tea-hc daemon` is offline; `remote_hc` = `hc` not running on host).
 
@@ -42,7 +42,15 @@ tea-hc exec --cwd /path/to/repo --cmd 'rg -n "TODO" internal/ | head -n 40'
 ```
 - Streams remote stdout/stderr cleanly and exits with the remote process exit code (`--json` returns structured `exitCode`, `stdout`, `stderr`, `timedOut`, `truncated`).
 - Pipe multiline stdin via `--stdin` instead of fragile shell quoting.
-- If the daemon returns `disabled` (`--disable-exec`), fall back to creating a tracked terminal with `tea-hc new`.
+- If the daemon returns `disabled` or `permission denied` (`--disable-exec` or `--no-exec` token), fall back to `tea-hc cp` for files or a tracked terminal if allowed.
+
+### A2. File Transfer (`tea-hc cp`)
+Transfer files up to 64 MiB with chunked E2E SHA-256 verification (prefix remote paths with `:`):
+```sh
+tea-hc cp ./patch.diff :/path/to/repo/patch.diff --overwrite --json
+tea-hc cp :/path/to/repo/build.log ./build.log --json
+```
+Always use `tea-hc cp` instead of base64-encoding files through `exec`.
 
 ### B. Persistent Terminals & Interactive Agents (`herdr`-only, No `tea` Needed)
 Use persistent terminals for builds, tests, dev servers, or interactive TUI/coding agents:
