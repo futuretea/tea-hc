@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +59,16 @@ func decodeUnaryResponse(line []byte, method string, out any) error {
 	return nil
 }
 
+func classifyUnaryIOErr(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return fmt.Errorf("%w: %v", ErrUnavailable, err)
+}
+
 func (c *Client) callUnary(ctx context.Context, method string, params any, out any) error {
 	conn, err := c.dial(ctx)
 	if err != nil {
@@ -79,21 +91,15 @@ func (c *Client) callUnary(ctx context.Context, method string, params any, out a
 		return err
 	}
 	if _, err := conn.Write(append(reqBytes, '\n')); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return classifyUnaryIOErr(ctx, err)
 	}
 	limited := io.LimitReader(conn, maxUnaryResponseBytes+1)
 	line, err := bufio.NewReaderSize(limited, 64*1024).ReadBytes('\n')
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if len(line) > maxUnaryResponseBytes {
 			return fmt.Errorf("hcclient: rpc %s response exceeded %d bytes", method, maxUnaryResponseBytes)
 		}
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return classifyUnaryIOErr(ctx, err)
 	}
 	return decodeUnaryResponse(line, method, out)
 }
