@@ -3,7 +3,7 @@ DIST_DIR := dist
 VERSION ?= 0.1.0
 LDFLAGS := -s -w -X main.appVersion=$(VERSION)
 
-.PHONY: web build build-headless build-linux-headless build-darwin-headless test test-headless check
+.PHONY: web build build-headless build-linux-headless build-darwin-headless skill-zip test test-headless check
 
 web:
 	cd web && pnpm build
@@ -22,6 +22,11 @@ build-linux-headless:
 build-darwin-headless:
 	mkdir -p $(DIST_DIR)
 	GOWORK=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags headless -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-darwin-arm64-headless ./cmd/tea-hc
+
+skill-zip:
+	mkdir -p $(DIST_DIR)
+	rm -f $(DIST_DIR)/tea-hc-skill.zip
+	cd skills && zip -q -r ../$(DIST_DIR)/tea-hc-skill.zip tea-hc
 
 test:
 	GOWORK=off go vet ./...

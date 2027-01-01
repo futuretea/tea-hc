@@ -136,6 +136,9 @@ func TestSubscribeIgnoresStaleSeqAfterMissedAndSendsCredit(t *testing.T) {
 	if got[1].Kind != "title" || got[1].Seq != 21 {
 		t.Fatalf("expected fresh seq 21 (with stale seq 15 dropped), got %+v", got[1])
 	}
+	for deadline := time.Now().Add(500 * time.Millisecond); creditsReceived.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if creditsReceived.Load() == 0 {
 		t.Fatalf("expected subscribe channel to send FrameCredit")
 	}

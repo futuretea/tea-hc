@@ -43,6 +43,7 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags headless -trimpath \
             -ldflags="-s -w -X main.appVersion=${VERSION}" \
             -o dist/tea-hc-darwin-arm64-headless ./cmd/tea-hc
+          (cd skills && zip -q -r ../dist/tea-hc-skill.zip tea-hc)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -111,7 +112,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          chmod +x dist/tea-hc-*
+          chmod +x dist/tea-hc-linux-* dist/tea-hc-darwin-*
           (cd dist && sha256sum tea-hc-* > SHA256SUMS)
           gh release create "${GITHUB_REF_NAME}" dist/tea-hc-* dist/SHA256SUMS \
             --repo "${GITHUB_REPOSITORY}" \

@@ -36,6 +36,8 @@ For persistent background operation, see [deploy/tea-hc-daemon.service](deploy/t
 
 ## Ephemeral Agent / ChatGPT Linux Shell Quickstart
 
+For ChatGPT Skills, Codex, Claude, or other AI agents, use the bundled Agent Skill at [skills/tea-hc/SKILL.md](skills/tea-hc/SKILL.md) (also packaged as `tea-hc-skill.zip` via `make skill-zip` / GitHub Releases, and embedded verbatim in `tea-hc --skill`).
+
 ```bash
 export TEA_HC_PAIR_URI='tea-hc://connect?...'
 

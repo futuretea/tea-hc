@@ -1,5 +1,7 @@
 package cli
 
+import "github.com/futuretea/tea-hc/skills"
+
 const rootHelpText = `tea-hc — E2E-encrypted remote control for herdr (hc) and @futuretea/tea
 
 USAGE
@@ -67,42 +69,4 @@ var subcommandHelp = map[string]string{
 	"respond":   "Usage: tea-hc respond <id> <requestId> (--approve --allow-approve [--option <label>] | --deny | --revise <text> | --cancel | --response-json <json> --allow-approve) [--json]\n",
 }
 
-const skillDocText = `# tea-hc Agent Operating Manual
-
-tea-hc controls remote machines running herdr (hc) + tea-hc daemon (with @futuretea/tea optional) over E2E-encrypted WebSockets via tea-relay.
-
-## 1. Targeting & Secrets
-- Prefer env var: export TEA_HC_PAIR_URI='tea-hc://connect?...' (zero config files required).
-- Or pipe once via --uri-stdin. Never echo, log, or print TEA_HC_PAIR_URI or connectCode.
-- Use --json on every inspection command for machine-stable output.
-
-## 2. Quick Workflow (herdr-only, no tea needed)
-- Diagnose link:    tea-hc doctor --json
-- Check link:       tea-hc info --json
-- One-shot command: tea-hc exec --cwd /repo -- git status -s
-- List terminals:   tea-hc ls --json
-- Start terminal:   tea-hc new --cwd /repo --name build -- go test ./...
-- Wait for finish:  tea-hc wait hc:build --timeout 180s --json
-- Read screen:      tea-hc read hc:build --lines 80
-- Send text:        tea-hc send hc:work "ls -la" --wait --timeout 30s
-- Send keys:        tea-hc keys hc:work ctrl+c
-- Interrupt:        tea-hc interrupt hc:work --json
-- Terminate:        tea-hc kill hc:build --yes
-
-## 3. Structured tea Sessions (when teaBound=true)
-- Start tea:        tea-hc new --kind tea --cwd /repo --json
-- Prompt & wait:    tea-hc send hc:tea-1 "Fix failing tests" --wait --timeout 180s --json
-- Read history:     tea-hc history hc:tea-1 --limit 30 --json
-- Abort turn:       tea-hc abort hc:tea-1
-- Handle approval:  if send --wait exits with code 4 (pending_interaction), inspect the request
-                    and only approve when explicitly authorized:
-                    tea-hc respond <id> <requestId> --approve --allow-approve --json
-                    (or --deny / --revise "feedback" / --cancel)
-
-## 4. Exit Codes
-- 0: success (non-JSON exec exits with remote process exit code)
-- 1: transport/runtime/remote error
-- 2: usage error or missing safety flag (--yes / --allow-approve)
-- 3: authentication failed (connectCode invalid or rotated)
-- 4: timeout or pending_interaction check-in
-`
+var skillDocText = skills.SkillMarkdown
