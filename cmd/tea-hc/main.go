@@ -13,10 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/futuretea/tea-hc/internal/cli"
 	"github.com/futuretea/tea-hc/internal/daemon"
 	"github.com/futuretea/tea-hc/internal/notify"
 	"github.com/futuretea/tea-relay/pkg/e2e"
 )
+
+const appVersion = "0.1.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -25,25 +28,20 @@ func main() {
 			os.Exit(runDaemonCLI(os.Args[2:]))
 		case "pair":
 			os.Exit(runPairCLI(os.Args[2:], os.Stdout, os.Stderr))
-		case "-h", "--help", "help":
-			printUsage()
-			os.Exit(0)
+		default:
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			code := cli.Run(ctx, os.Args[1:], cli.IO{
+				BuildVariant: buildVariant,
+				Version:      appVersion,
+			})
+			stop()
+			os.Exit(code)
 		}
 	}
 	if err := runDesktopGUI(); err != nil {
 		fmt.Fprintf(os.Stderr, "tea-hc: %v\n", err)
-		os.Exit(1)
+		os.Exit(cli.ExitUsage)
 	}
-}
-
-func printUsage() {
-	fmt.Print(`tea-hc — dedicated remote control host daemon & desktop client for @futuretea/tea + hc
-
-Usage:
-  tea-hc                       Launch desktop GUI
-  tea-hc daemon [flags]        Run host daemon bridging hc + tea to local/LAN/tea-relay
-  tea-hc pair [flags]          Print (or --rotate) pairing URI for this host
-`)
 }
 
 func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, error) {
@@ -58,6 +56,7 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 	relayToken := fs.String("relay-token", os.Getenv("TEA_RELAY_AUTH_TOKEN"), "Bearer token for tea-relay host auth")
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
+	disableExec := fs.Bool("disable-exec", false, "disable remote host.exec (hc machine.exec) RPC")
 	if err := fs.Parse(args); err != nil {
 		return daemon.Options{}, err
 	}
@@ -80,6 +79,7 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 		RelayURL:        *relayURL,
 		RelayAuthToken:  *relayToken,
 		TeaBinary:       *teaBin,
+		DisableExec:     *disableExec,
 		NotifySink:      sink,
 		Logger:          logger,
 	}, nil

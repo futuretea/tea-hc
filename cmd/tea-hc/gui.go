@@ -1,3 +1,5 @@
+//go:build !headless
+
 package main
 
 import (
@@ -11,6 +13,8 @@ import (
 	"github.com/futuretea/tea-hc/internal/hostclient"
 	"github.com/futuretea/tea-hc/web"
 )
+
+const buildVariant = "desktop"
 
 // BridgeEvent is pushed from Go to the WebView over *mygo.Channel[BridgeEvent].
 type BridgeEvent struct {

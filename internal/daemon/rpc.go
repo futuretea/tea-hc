@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/proto"
@@ -18,7 +17,11 @@ const maxPTYChunkSize = 32 * 1024
 type rpcHandler func(ctx context.Context, cs *clientSession, params json.RawMessage) (any, func(ok bool), *proto.RPCError)
 
 func (d *Daemon) handleRPC(cs *clientSession, req proto.Envelope) {
-	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	parentCtx := cs.ctx
+	if parentCtx == nil {
+		parentCtx = d.ctx
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, rpcTimeoutFor(req.Method, req.Params))
 	defer cancel()
 
 	res, postSend, rpcErr := d.dispatchRPC(ctx, cs, req.Method, req.Params)
@@ -56,6 +59,7 @@ func (d *Daemon) handleRPC(cs *clientSession, req proto.Envelope) {
 func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method string, params json.RawMessage) (any, func(ok bool), *proto.RPCError) {
 	handlers := map[string]rpcHandler{
 		"host.info":            d.rpcHostInfo,
+		"host.exec":            d.rpcHostExec,
 		"sessions.list":        d.rpcSessionsList,
 		"session.create":       d.rpcSessionCreate,
 		"session.kill":         d.rpcSessionKill,
@@ -69,6 +73,11 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 		"terminal.attach":      d.rpcTerminalAttach,
 		"terminal.resize":      d.rpcTerminalResize,
 		"terminal.detach":      d.rpcTerminalDetach,
+		"terminal.read":        d.rpcTerminalRead,
+		"terminal.send":        d.rpcTerminalSend,
+		"terminal.keys":        d.rpcTerminalKeys,
+		"terminal.interrupt":   d.rpcTerminalInterrupt,
+		"terminal.wait":        d.rpcTerminalWait,
 	}
 	h, ok := handlers[method]
 	if !ok {
@@ -104,17 +113,9 @@ func (d *Daemon) rpcSessionCreate(ctx context.Context, _ *clientSession, params 
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
 	}
-	kind := strings.TrimSpace(p.Kind)
-	if kind == "" {
-		kind = "tea"
-	}
-	if kind != "tea" && kind != "shell" {
-		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "kind must be tea or shell"}
-	}
-	runParams := hcclient.RunParams{Cwd: strings.TrimSpace(p.Cwd), NoParent: true, Keep: true}
-	if kind == "tea" {
-		runParams.Argv = []string{d.opts.TeaBinary}
-		runParams.Env = map[string]string{"TEA_HC_BRIDGE_SOCK": d.bridge.SocketPath()}
+	runParams, rpcErr := buildSessionRunParams(p, d.opts.TeaBinary, d.bridge.SocketPath())
+	if rpcErr != nil {
+		return nil, nil, rpcErr
 	}
 	term, err := d.hc.RunTerminal(ctx, runParams)
 	if err != nil {
@@ -128,6 +129,37 @@ func (d *Daemon) rpcSessionCreate(ctx context.Context, _ *clientSession, params 
 		d.broadcastEvent("session.upsert", item)
 	}
 	return map[string]any{"session": item, "terminal": term}, nil, nil
+}
+
+func buildSessionRunParams(p proto.SessionCreateParams, teaBin, bridgeSock string) (hcclient.RunParams, *proto.RPCError) {
+	kind := strings.TrimSpace(p.Kind)
+	if kind == "" {
+		kind = "tea"
+	}
+	if kind != "tea" && kind != "shell" {
+		return hcclient.RunParams{}, &proto.RPCError{Code: "invalid_params", Message: "kind must be tea or shell"}
+	}
+	line := strings.TrimSpace(p.Line)
+	if len(p.Argv) > 0 && line != "" {
+		return hcclient.RunParams{}, &proto.RPCError{Code: "invalid_params", Message: "argv and line are mutually exclusive"}
+	}
+	if kind == "tea" && (len(p.Argv) > 0 || line != "") {
+		return hcclient.RunParams{}, &proto.RPCError{Code: "invalid_params", Message: "argv/line only supported for kind=shell"}
+	}
+	runParams := hcclient.RunParams{
+		Cwd:      strings.TrimSpace(p.Cwd),
+		Name:     strings.TrimSpace(p.Name),
+		NoParent: true,
+		Keep:     true,
+	}
+	if kind == "tea" {
+		runParams.Argv = []string{teaBin}
+		runParams.Env = map[string]string{"TEA_HC_BRIDGE_SOCK": bridgeSock}
+		return runParams, nil
+	}
+	runParams.Argv = p.Argv
+	runParams.Line = line
+	return runParams, nil
 }
 
 func (d *Daemon) rpcSessionKill(ctx context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {

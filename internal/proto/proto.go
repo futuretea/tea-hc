@@ -71,8 +71,11 @@ type HostInfo struct {
 }
 
 type SessionCreateParams struct {
-	Cwd  string `json:"cwd"`
-	Kind string `json:"kind"` // "tea" | "shell"
+	Cwd  string   `json:"cwd"`
+	Kind string   `json:"kind"` // "tea" | "shell"
+	Name string   `json:"name,omitempty"`
+	Argv []string `json:"argv,omitempty"`
+	Line string   `json:"line,omitempty"`
 }
 
 type SessionIDParams struct {

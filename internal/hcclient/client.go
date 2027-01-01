@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxUnaryResponseBytes = 16 * 1024 * 1024
 
 // Client speaks JSON-RPC 2.0 and binary framing over herdr-core's Unix socket.
 type Client struct {
@@ -40,14 +43,6 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-func setConnDeadline(ctx context.Context, conn net.Conn) {
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-		return
-	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-}
-
 func decodeUnaryResponse(line []byte, method string, out any) error {
 	var resp rpcResponse
 	if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
@@ -68,7 +63,8 @@ func (c *Client) callUnary(ctx context.Context, method string, params any, out a
 		return err
 	}
 	defer conn.Close()
-	setConnDeadline(ctx, conn)
+	clearDeadline := applySetupDeadline(ctx, conn)
+	defer clearDeadline()
 
 	if params == nil {
 		params = map[string]any{}
@@ -83,10 +79,20 @@ func (c *Client) callUnary(ctx context.Context, method string, params any, out a
 		return err
 	}
 	if _, err := conn.Write(append(reqBytes, '\n')); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	line, err := bufio.NewReaderSize(conn, 64*1024).ReadBytes('\n')
+	limited := io.LimitReader(conn, maxUnaryResponseBytes+1)
+	line, err := bufio.NewReaderSize(limited, 64*1024).ReadBytes('\n')
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(line) > maxUnaryResponseBytes {
+			return fmt.Errorf("hcclient: rpc %s response exceeded %d bytes", method, maxUnaryResponseBytes)
+		}
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return decodeUnaryResponse(line, method, out)

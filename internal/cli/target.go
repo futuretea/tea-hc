@@ -1,0 +1,250 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/hostclient"
+	"github.com/futuretea/tea-relay/pkg/e2e"
+)
+
+const (
+	defaultConnectTimeout = 12 * time.Second
+	defaultRPCTimeout     = 20 * time.Second
+	clientRPCGraceBuffer  = 5 * time.Second
+	maxSecretStdinBytes   = 8 * 1024
+)
+
+func loadKnownHosts(stdio IO) []hostclient.HostProfile {
+	var all []hostclient.HostProfile
+	if stdio.DaemonStatePath != "" {
+		if st, err := daemon.LoadState(stdio.DaemonStatePath); err == nil && st.LocalURL != "" {
+			all = append(all, hostclient.HostProfile{
+				ID:          "local",
+				Name:        "This Machine (Local)",
+				LocalURL:    st.LocalURL,
+				ConnectCode: st.ConnectCode,
+				IsLocal:     true,
+			})
+		}
+	}
+	if saved, err := hostclient.NewProfileStore(stdio.ProfilesPath).Load(); err == nil {
+		all = append(all, saved...)
+	}
+	return all
+}
+
+func readURIInput(stdio IO, g globalOpts) (string, bool, int, error) {
+	if g.URI != "" && g.URIStdin {
+		return "", true, ExitUsage, fmt.Errorf("--uri and --uri-stdin are mutually exclusive")
+	}
+	if g.URIStdin {
+		data, err := io.ReadAll(io.LimitReader(stdio.Stdin, maxSecretStdinBytes))
+		if err != nil {
+			return "", true, ExitError, fmt.Errorf("read pairing URI from stdin: %w", err)
+		}
+		raw := strings.TrimSpace(string(data))
+		if raw == "" {
+			return "", true, ExitUsage, fmt.Errorf("stdin pairing URI is empty")
+		}
+		return raw, true, ExitOK, nil
+	}
+	if strings.TrimSpace(g.URI) != "" {
+		return strings.TrimSpace(g.URI), true, ExitOK, nil
+	}
+	if envURI := strings.TrimSpace(stdio.Env("TEA_HC_PAIR_URI")); envURI != "" {
+		return envURI, false, ExitOK, nil
+	}
+	return "", false, ExitOK, nil
+}
+
+func collectProfileSecrets(prof hostclient.HostProfile, extra ...string) []string {
+	secrets := append([]string{}, extra...)
+	if prof.ConnectCode != "" {
+		secrets = append(secrets, prof.ConnectCode)
+		if rawCode, err := e2e.DecodeConnectCode(prof.ConnectCode); err == nil {
+			if token, derr := e2e.DeriveRoutingToken(rawCode); derr == nil && token != "" {
+				secrets = append(secrets, token)
+			}
+		}
+	}
+	return secrets
+}
+
+func resolveTarget(stdio IO, g globalOpts) (hostclient.HostProfile, []string, int, error) {
+	rawURI, explicitURI, code, err := readURIInput(stdio, g)
+	if err != nil {
+		return hostclient.HostProfile{}, nil, code, err
+	}
+	explicitHost := strings.TrimSpace(g.Host)
+	if explicitURI && explicitHost != "" {
+		return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("--host cannot be combined with --uri or --uri-stdin")
+	}
+	// Explicit --host overrides TEA_HC_PAIR_URI env fallback.
+	if explicitHost != "" {
+		return selectSavedHost(loadKnownHosts(stdio), explicitHost)
+	}
+	if rawURI != "" {
+		prof, err := hostclient.ProfileFromPairingURI("ephemeral", rawURI)
+		if err != nil {
+			return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("invalid pairing URI (expected tea-hc://connect?u=...&k=...)")
+		}
+		return prof, collectProfileSecrets(prof, rawURI), ExitOK, nil
+	}
+	return selectSavedHost(loadKnownHosts(stdio), strings.TrimSpace(stdio.Env("TEA_HC_HOST")))
+}
+
+func selectSavedHost(known []hostclient.HostProfile, selector string) (hostclient.HostProfile, []string, int, error) {
+	if selector != "" {
+		for _, p := range known {
+			if p.ID == selector || strings.EqualFold(p.Name, selector) {
+				return p, collectProfileSecrets(p), ExitOK, nil
+			}
+		}
+		return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("host %q not found; run 'tea-hc hosts' to list configured hosts", selector)
+	}
+	for _, p := range known {
+		if p.IsLocal {
+			return p, collectProfileSecrets(p), ExitOK, nil
+		}
+	}
+	if len(known) == 1 {
+		return known[0], collectProfileSecrets(known[0]), ExitOK, nil
+	}
+	if len(known) == 0 {
+		return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("no target host configured; set TEA_HC_PAIR_URI, pass --uri-stdin, or run 'tea-hc host add <name> --uri-stdin'")
+	}
+	ids := make([]string, 0, len(known))
+	for _, p := range known {
+		ids = append(ids, p.ID)
+	}
+	return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("multiple hosts configured (%s); pass --host <id> or set TEA_HC_HOST", strings.Join(ids, ", "))
+}
+
+type targetConn struct {
+	client  *hostclient.Client
+	profile hostclient.HostProfile
+	status  hostclient.Status
+	secrets []string
+}
+
+func connectTarget(ctx context.Context, stdio IO, g globalOpts) (*targetConn, int) {
+	prof, secrets, code, err := resolveTarget(stdio, g)
+	if err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc: %s\n", scrubSecrets(err.Error(), secrets))
+		return nil, code
+	}
+	dialTimeout := defaultConnectTimeout
+	if g.Timeout > 0 && g.Timeout < dialTimeout {
+		dialTimeout = g.Timeout
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	client, st, err := hostclient.DialOneShot(dialCtx, prof, hostclient.ClientOptions{})
+	if err != nil {
+		return nil, reportConnectError(stdio.Stderr, prof, err, secrets)
+	}
+	return &targetConn{client: client, profile: prof, status: st, secrets: secrets}, ExitOK
+}
+
+func reportConnectError(stderr io.Writer, prof hostclient.HostProfile, err error, secrets []string) int {
+	if errors.Is(err, e2e.ErrAuthFailed) || errors.Is(err, e2e.ErrProtocol) {
+		fmt.Fprintf(stderr, "tea-hc: authentication failed for host %q: pairing code rejected or rotated. Refresh TEA_HC_PAIR_URI or re-add from 'tea-hc pair'.\n", prof.Name)
+		return ExitAuth
+	}
+	if errors.Is(err, hostclient.ErrHostOffline) {
+		fmt.Fprintf(stderr, "tea-hc: host %q is offline on relay (close 4004): check that 'tea-hc daemon' is running on the target machine.\n", prof.Name)
+		return ExitError
+	}
+	endpoint := sanitizeEndpoint(prof.RelayURL)
+	if endpoint == "" {
+		endpoint = sanitizeEndpoint(prof.LocalURL)
+	}
+	msg := scrubSecrets(err.Error(), secrets)
+	fmt.Fprintf(stderr, "tea-hc: cannot connect to host %q (%s): %s\n", prof.Name, endpoint, msg)
+	return ExitError
+}
+
+func sanitizeEndpoint(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func scrubSecrets(msg string, secrets []string) string {
+	out := msg
+	for _, s := range secrets {
+		if len(s) >= 8 {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func rpcContext(ctx context.Context, g globalOpts, fallback time.Duration) (context.Context, context.CancelFunc) {
+	d := fallback
+	if d <= 0 {
+		d = defaultRPCTimeout
+	}
+	if g.Timeout > 0 {
+		d = g.Timeout
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// blockingRPCContext gives the client context a grace buffer above the remote hc timeout
+// so structured timeout JSON and partial exec stdout/stderr arrive before client cancellation.
+func blockingRPCContext(ctx context.Context, g globalOpts, defaultRemoteSec float64) (context.Context, context.CancelFunc, float64) {
+	remoteSec := defaultRemoteSec
+	if g.Timeout > 0 {
+		remoteSec = g.Timeout.Seconds()
+	}
+	clientDur := time.Duration(remoteSec*float64(time.Second)) + clientRPCGraceBuffer
+	cctx, cancel := context.WithTimeout(ctx, clientDur)
+	return cctx, cancel, remoteSec
+}
+
+func reportRPCError(stderr io.Writer, err error, secrets []string) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		fmt.Fprintln(stderr, "tea-hc: request timed out; increase --timeout or inspect target session with 'tea-hc ls'.")
+		return ExitPendingOrTimeout
+	}
+	var rpcErr *hostclient.RPCError
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case "timeout":
+			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitPendingOrTimeout
+		case "invalid_params":
+			fmt.Fprintf(stderr, "tea-hc: invalid request: %s\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitUsage
+		case "disabled":
+			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitError
+		case "tea_unavailable":
+			fmt.Fprintf(stderr, "tea-hc: session is not tea-bound (%s); use terminal commands or start 'tea-hc new --kind tea'.\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitError
+		}
+	}
+	fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(err.Error(), secrets))
+	return ExitError
+}
+
+func writeJSON(w io.Writer, v any) int {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return ExitError
+	}
+	return ExitOK
+}

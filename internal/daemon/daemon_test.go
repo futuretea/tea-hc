@@ -103,6 +103,32 @@ func (f *fakeHCBackend) Attach(_ context.Context, address string, cols, rows uin
 	return p, hcclient.Terminal{Address: address, Cols: cols, Rows: rows}, nil
 }
 
+func (f *fakeHCBackend) ReadTerminal(_ context.Context, _ hcclient.ReadParams) (hcclient.ReadResult, error) {
+	return hcclient.ReadResult{Text: "screen", Complete: true, How: "screen"}, nil
+}
+
+func (f *fakeHCBackend) SendTerminal(_ context.Context, _ hcclient.SendParams) (hcclient.SendResult, error) {
+	return hcclient.SendResult{Turn: 1}, nil
+}
+
+func (f *fakeHCBackend) KeysTerminal(_ context.Context, _ hcclient.KeysParams) (hcclient.KeysResult, error) {
+	return hcclient.KeysResult{Turn: 1}, nil
+}
+
+func (f *fakeHCBackend) InterruptTerminal(_ context.Context, _ hcclient.InterruptParams) (hcclient.InterruptResult, error) {
+	return hcclient.InterruptResult{Key: "ctrl+c", Outcome: "stopped"}, nil
+}
+
+func (f *fakeHCBackend) WaitTerminal(_ context.Context, p hcclient.WaitParams) (hcclient.WaitResult, error) {
+	code := 0
+	return hcclient.WaitResult{Terminal: p.Terminal, Ended: true, ExitCode: &code, Reason: "exit", Turn: 1}, nil
+}
+
+func (f *fakeHCBackend) Exec(_ context.Context, _ hcclient.ExecParams) (hcclient.ExecResult, error) {
+	code := 0
+	return hcclient.ExecResult{Code: &code, Ms: 1}, nil
+}
+
 // testRelay implements a minimal in-test relay speaking pkg/relayclient's 5B mux wire format.
 type testRelay struct {
 	authToken string

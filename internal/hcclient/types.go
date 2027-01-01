@@ -58,11 +58,108 @@ func (t Terminal) StatusText() string {
 // RunParams configures hc terminal.run.
 type RunParams struct {
 	Argv     []string          `json:"argv,omitempty"`
+	Line     string            `json:"line,omitempty"`
+	Name     string            `json:"name,omitempty"`
 	Cwd      string            `json:"cwd,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
 	NoParent bool              `json:"no_parent,omitempty"`
 	Keep     bool              `json:"keep,omitempty"`
 	Labels   map[string]string `json:"labels,omitempty"`
+}
+
+// ReadParams configures hc terminal.read.
+type ReadParams struct {
+	Terminal string `json:"terminal"`
+	Lines    int    `json:"lines,omitempty"`
+}
+
+// ReadResult mirrors hc OpenRPC ReadResult.
+type ReadResult struct {
+	Text     string  `json:"text"`
+	Complete bool    `json:"complete"`
+	How      string  `json:"how"`
+	Why      *string `json:"why,omitempty"`
+}
+
+// SendParams configures hc terminal.send.
+type SendParams struct {
+	Terminal string   `json:"terminal"`
+	Text     string   `json:"text"`
+	Force    bool     `json:"force,omitempty"`
+	If       string   `json:"if,omitempty"`
+	Wait     bool     `json:"wait,omitempty"`
+	Timeout  *float64 `json:"timeout,omitempty"`
+}
+
+// SendResult mirrors hc OpenRPC SendResult.
+type SendResult struct {
+	Started *bool       `json:"started,omitempty"`
+	Status  *string     `json:"status,omitempty"`
+	Turn    uint64      `json:"turn"`
+	Wait    *WaitResult `json:"wait,omitempty"`
+}
+
+// KeysParams configures hc terminal.keys.
+type KeysParams struct {
+	Terminal string   `json:"terminal"`
+	Keys     []string `json:"keys"`
+}
+
+// KeysResult mirrors hc OpenRPC KeysResult.
+type KeysResult struct {
+	Status *string `json:"status,omitempty"`
+	Turn   uint64  `json:"turn"`
+}
+
+// InterruptParams configures hc terminal.interrupt.
+type InterruptParams struct {
+	Terminal string   `json:"terminal"`
+	Timeout  *float64 `json:"timeout,omitempty"`
+}
+
+// InterruptResult mirrors hc OpenRPC InterruptResult.
+type InterruptResult struct {
+	Key     string `json:"key"`
+	Outcome string `json:"outcome"`
+}
+
+// WaitParams configures hc terminal.wait.
+type WaitParams struct {
+	Terminal string   `json:"terminal,omitempty"`
+	Output   string   `json:"output,omitempty"`
+	Timeout  *float64 `json:"timeout,omitempty"`
+}
+
+// WaitResult mirrors hc OpenRPC WaitResult.
+type WaitResult struct {
+	Terminal string  `json:"terminal"`
+	Ended    bool    `json:"ended"`
+	ExitCode *int    `json:"exit_code,omitempty"`
+	Signal   *int    `json:"signal,omitempty"`
+	Reason   string  `json:"reason"`
+	Status   *string `json:"status,omitempty"`
+	Turn     uint64  `json:"turn"`
+}
+
+// ExecParams configures hc machine.exec.
+type ExecParams struct {
+	Argv    []string          `json:"argv,omitempty"`
+	Line    string            `json:"line,omitempty"`
+	Cwd     string            `json:"cwd,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Input   string            `json:"input,omitempty"`
+	Timeout *float64          `json:"timeout,omitempty"`
+}
+
+// ExecResult mirrors hc OpenRPC ExecResult.
+type ExecResult struct {
+	Code      *int   `json:"code,omitempty"`
+	Signal    *int   `json:"signal,omitempty"`
+	Ms        uint64 `json:"ms"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	TimedOut  bool   `json:"timed_out"`
+	Truncated bool   `json:"truncated"`
 }
 
 // EventNotification represents an hc events.subscribe event or missed snapshot.

@@ -23,6 +23,8 @@ const (
 
 type clientSession struct {
 	id      string
+	ctx     context.Context
+	cancel  context.CancelFunc
 	sendRaw func(ctx context.Context, raw []byte) error
 	closeFn func()
 
@@ -43,6 +45,7 @@ func (cs *clientSession) closeAll() {
 		return
 	}
 	cs.closed = true
+	cancel := cs.cancel
 	if cs.hsTimer != nil {
 		cs.hsTimer.Stop()
 		cs.hsTimer = nil
@@ -59,6 +62,9 @@ func (cs *clientSession) closeAll() {
 	}
 	cs.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, p := range ptys {
 		_ = p.Close()
 	}
@@ -226,8 +232,11 @@ func (d *Daemon) newClientSession(id string, sendRaw func(context.Context, []byt
 	if err != nil {
 		return nil, err
 	}
+	cctx, ccancel := context.WithCancel(d.ctx)
 	cs := &clientSession{
 		id:      id,
+		ctx:     cctx,
+		cancel:  ccancel,
 		sendRaw: sendRaw,
 		closeFn: closeFn,
 		hs:      hs,

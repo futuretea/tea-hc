@@ -36,6 +36,12 @@ type HCBackend interface {
 	KillTerminal(ctx context.Context, address string) error
 	Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error)
 	Attach(ctx context.Context, address string, cols, rows uint16, history int) (PTYHandle, hcclient.Terminal, error)
+	ReadTerminal(ctx context.Context, params hcclient.ReadParams) (hcclient.ReadResult, error)
+	SendTerminal(ctx context.Context, params hcclient.SendParams) (hcclient.SendResult, error)
+	KeysTerminal(ctx context.Context, params hcclient.KeysParams) (hcclient.KeysResult, error)
+	InterruptTerminal(ctx context.Context, params hcclient.InterruptParams) (hcclient.InterruptResult, error)
+	WaitTerminal(ctx context.Context, params hcclient.WaitParams) (hcclient.WaitResult, error)
+	Exec(ctx context.Context, params hcclient.ExecParams) (hcclient.ExecResult, error)
 }
 
 type realHCBackend struct {
@@ -62,6 +68,30 @@ func (r realHCBackend) Attach(ctx context.Context, address string, cols, rows ui
 	return r.c.Attach(ctx, address, cols, rows, history)
 }
 
+func (r realHCBackend) ReadTerminal(ctx context.Context, params hcclient.ReadParams) (hcclient.ReadResult, error) {
+	return r.c.ReadTerminal(ctx, params)
+}
+
+func (r realHCBackend) SendTerminal(ctx context.Context, params hcclient.SendParams) (hcclient.SendResult, error) {
+	return r.c.SendTerminal(ctx, params)
+}
+
+func (r realHCBackend) KeysTerminal(ctx context.Context, params hcclient.KeysParams) (hcclient.KeysResult, error) {
+	return r.c.KeysTerminal(ctx, params)
+}
+
+func (r realHCBackend) InterruptTerminal(ctx context.Context, params hcclient.InterruptParams) (hcclient.InterruptResult, error) {
+	return r.c.InterruptTerminal(ctx, params)
+}
+
+func (r realHCBackend) WaitTerminal(ctx context.Context, params hcclient.WaitParams) (hcclient.WaitResult, error) {
+	return r.c.WaitTerminal(ctx, params)
+}
+
+func (r realHCBackend) Exec(ctx context.Context, params hcclient.ExecParams) (hcclient.ExecResult, error) {
+	return r.c.Exec(ctx, params)
+}
+
 // Options configures the host daemon.
 type Options struct {
 	StatePath        string
@@ -74,6 +104,7 @@ type Options struct {
 	RelayURL         string // optional e.g. "wss://relay.example.com"
 	RelayAuthToken   string // optional Bearer token for tea-relay
 	TeaBinary        string // default "tea"
+	DisableExec      bool   // disables host.exec (hc machine.exec) RPC
 	HandshakeTimeout time.Duration
 	MaxDirectConns   int
 	NotifySink       notify.Sink

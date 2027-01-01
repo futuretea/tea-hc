@@ -13,6 +13,19 @@ import (
 	"github.com/futuretea/tea-relay/pkg/relayclient"
 )
 
+var ErrHostOffline = errors.New("hostclient: host offline on relay")
+
+// RPCError represents a structured RPC failure returned by the remote daemon.
+type RPCError struct {
+	Method  string
+	Code    string
+	Message string
+}
+
+func (e *RPCError) Error() string {
+	return fmt.Sprintf("rpc %s (%s): %s", e.Method, e.Code, e.Message)
+}
+
 type dialCandidate struct {
 	transport string
 	url       string
@@ -294,7 +307,7 @@ func (c *Client) Request(ctx context.Context, method string, params any) (json.R
 			return nil, relayclient.ErrNotConnected
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("rpc %s (%s): %s", method, resp.Error.Code, resp.Error.Message)
+			return nil, &RPCError{Method: method, Code: resp.Error.Code, Message: resp.Error.Message}
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
