@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify headless tests
+        env:
+          GOWORK: "off"
+        run: |
+          go vet -tags headless ./cmd/tea-hc ./internal/...
+          go test -tags headless -race -count=1 ./cmd/tea-hc ./internal/...
+
+      - name: Build static headless binaries
+        env:
+          GOWORK: "off"
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -trimpath \
+            -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o dist/tea-hc-linux-amd64 ./cmd/tea-hc
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags headless -trimpath \
+            -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o dist/tea-hc-linux-arm64 ./cmd/tea-hc
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags headless -trimpath \
+            -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o dist/tea-hc-darwin-arm64-headless ./cmd/tea-hc
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headless-binaries
+          path: dist/tea-hc-*
+
+  build-desktop-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build web frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm build
+
+      - name: Build macOS desktop binary
+        env:
+          GOWORK: "off"
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          go test -race -count=1 ./...
+          go build -trimpath \
+            -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o dist/tea-hc-darwin-arm64 ./cmd/tea-hc
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-desktop-binary
+          path: dist/tea-hc-darwin-arm64
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-headless, build-desktop-macos]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          chmod +x dist/tea-hc-*
+          (cd dist && sha256sum tea-hc-* > SHA256SUMS)
+          gh release create "${GITHUB_REF_NAME}" dist/tea-hc-* dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --generate-notes \
+            --title "tea-hc ${GITHUB_REF_NAME}"

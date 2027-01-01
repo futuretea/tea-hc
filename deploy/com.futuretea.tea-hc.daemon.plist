@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent template for tea-hc daemon.
+  Install:
+    1. Create state & config directories and 0600 env file (KEY=VALUE lines; never commit secrets):
+         mkdir -p ~/.local/state/tea-hc ~/.config/tea-hc
+         install -m 0600 /dev/null ~/.config/tea-hc/daemon.env
+       Add lines such as:
+         TEA_RELAY_URL=wss://relay.example.com
+         TEA_RELAY_AUTH_TOKEN=<high-entropy-secret>
+    2. Replace __HOME__ below with your home directory and copy to:
+         ~/Library/LaunchAgents/com.futuretea.tea-hc.daemon.plist
+    3. Load:
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.futuretea.tea-hc.daemon.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.futuretea.tea-hc.daemon</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>env_file="$HOME/.config/tea-hc/daemon.env"; if [ -f "$env_file" ] &amp;&amp; [ ! -L "$env_file" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; esac; key="${line%%=*}"; val="${line#*=}"; case "$key" in TEA_RELAY_URL|TEA_RELAY_AUTH_TOKEN|TEA_HC_NOTIFY_WEBHOOK|HC_SOCKET|HC_SESSION|PATH) export "$key=$val" ;; esac; done &lt; "$env_file"; fi; exec "$HOME/.local/bin/tea-hc" daemon</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/state/tea-hc/daemon.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/state/tea-hc/daemon.err.log</string>
+</dict>
+</plist>

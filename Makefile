@@ -1,30 +1,37 @@
 BINARY := tea-hc
 DIST_DIR := dist
+VERSION ?= 0.1.0
+LDFLAGS := -s -w -X main.appVersion=$(VERSION)
 
-.PHONY: web build build-headless build-linux-headless test test-headless check
+.PHONY: web build build-headless build-linux-headless build-darwin-headless test test-headless check
 
 web:
 	cd web && pnpm build
 
 build: web
-	go build -o $(BINARY) ./cmd/tea-hc
+	GOWORK=off go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/tea-hc
 
 build-headless:
-	CGO_ENABLED=0 go build -tags headless -trimpath -ldflags="-s -w" -o $(BINARY)-headless ./cmd/tea-hc
+	GOWORK=off CGO_ENABLED=0 go build -tags headless -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY)-headless ./cmd/tea-hc
 
 build-linux-headless:
 	mkdir -p $(DIST_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BINARY)-linux-amd64 ./cmd/tea-hc
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags headless -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BINARY)-linux-arm64 ./cmd/tea-hc
+	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-linux-amd64 ./cmd/tea-hc
+	GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags headless -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-linux-arm64 ./cmd/tea-hc
+
+build-darwin-headless:
+	mkdir -p $(DIST_DIR)
+	GOWORK=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags headless -trimpath -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-darwin-arm64-headless ./cmd/tea-hc
 
 test:
-	go vet ./...
-	go test -race ./...
+	GOWORK=off go vet ./...
+	GOWORK=off go test -race ./...
 
 test-headless:
-	go vet -tags headless ./...
-	go test -tags headless -race ./cmd/tea-hc ./internal/cli/...
+	GOWORK=off go vet -tags headless ./cmd/tea-hc ./internal/...
+	GOWORK=off go test -tags headless -race ./cmd/tea-hc ./internal/cli/...
 
 check: test test-headless
+	sh -n scripts/install.sh
 	tea-guard check --all
 	tea-guard test

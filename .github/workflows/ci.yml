@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet and test headless build
+        env:
+          GOWORK: "off"
+        run: |
+          go vet -tags headless ./cmd/tea-hc ./internal/...
+          go test -tags headless -race -cover -count=1 ./cmd/tea-hc ./internal/...
+
+      - name: Cross-compile static Linux binaries
+        env:
+          GOWORK: "off"
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -trimpath -o /tmp/tea-hc-linux-amd64 ./cmd/tea-hc
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags headless -trimpath -o /tmp/tea-hc-linux-arm64 ./cmd/tea-hc
+
+      - name: Check installer syntax
+        run: sh -n scripts/install.sh
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Typecheck, test, and build web frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm build
+
+  go-desktop:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build embedded web assets
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Vet, test, and build desktop binary
+        env:
+          GOWORK: "off"
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          go build -trimpath -o /tmp/tea-hc ./cmd/tea-hc

@@ -1,0 +1,24 @@
+# User-level systemd service for tea-hc daemon on Linux inner-network hosts.
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/tea-hc
+#   cp deploy/tea-hc-daemon.service ~/.config/systemd/user/tea-hc-daemon.service
+#   install -m 0600 /dev/null ~/.config/tea-hc/daemon.env
+#   # Put TEA_RELAY_URL=wss://relay.example.com and TEA_RELAY_AUTH_TOKEN=... in daemon.env
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tea-hc-daemon.service
+#   loginctl enable-linger "$USER"   # keep running after SSH logout
+
+[Unit]
+Description=tea-hc host daemon (herdr + optional tea E2E bridge)
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/tea-hc/daemon.env
+ExecStart=%h/.local/bin/tea-hc daemon
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

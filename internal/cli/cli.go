@@ -113,6 +113,7 @@ func commandTable() map[string]cmdHandler {
 		"version":   func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdVersion(g, a, s) },
 		"--version": func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdVersion(g, a, s) },
 		"info":      cmdInfo,
+		"doctor":    cmdDoctor,
 		"hosts":     func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdHosts(g, a, s) },
 		"host":      func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdHost(g, a, s) },
 		"ls":        cmdList,

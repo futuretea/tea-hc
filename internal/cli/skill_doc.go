@@ -36,6 +36,7 @@ HOST & DAEMON COMMANDS
   pair                 Print or --rotate the local host pairing URI
 
 OTHER
+  doctor               Diagnose local daemon/hc setup or remote relay+E2E link
   version              Print version and build variant (desktop | headless)
   --skill              Print compact operating manual for AI agents
 
@@ -49,6 +50,7 @@ EXIT CODES
 
 var subcommandHelp = map[string]string{
 	"info":      "Usage: tea-hc info [--host <id>] [--json]\n",
+	"doctor":    "Usage: tea-hc doctor [--host <id> | --uri-stdin | env TEA_HC_PAIR_URI] [--relay <wss://...>] [--state <path>] [--hc-sock <path>] [--json]\n",
 	"hosts":     "Usage: tea-hc hosts [--json]\n",
 	"host":      "Usage:\n  tea-hc host add <name> (--uri-stdin | --uri <uri> | env TEA_HC_PAIR_URI) [--json]\n  tea-hc host rm <id|name> --yes [--json]\n",
 	"ls":        "Usage: tea-hc ls [--host <id>] [--json]\n",
@@ -75,6 +77,7 @@ tea-hc controls remote machines running herdr (hc) + tea-hc daemon (with @future
 - Use --json on every inspection command for machine-stable output.
 
 ## 2. Quick Workflow (herdr-only, no tea needed)
+- Diagnose link:    tea-hc doctor --json
 - Check link:       tea-hc info --json
 - One-shot command: tea-hc exec --cwd /repo -- git status -s
 - List terminals:   tea-hc ls --json
