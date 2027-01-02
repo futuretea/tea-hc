@@ -41,22 +41,24 @@ type AccessScope struct {
 
 // Config configures the persistent async Task Manager.
 type Config struct {
-	Dir       string
-	Registry  *agents.Registry
-	TeaHost   TeaHost
-	HerdrHost HerdrHost
-	OnUpsert  func(summary proto.TaskSummary)
-	OnRemoved func(taskID, tokenID, cwd string)
+	Dir                     string
+	Registry                *agents.Registry
+	TeaHost                 TeaHost
+	HerdrHost               HerdrHost
+	AgyTrustedWorktreeRepos []string
+	OnUpsert                func(summary proto.TaskSummary)
+	OnRemoved               func(taskID, tokenID, cwd string)
 }
 
 // Manager persists and executes asynchronous coding-agent tasks decoupled from RPC connections.
 type Manager struct {
-	store     *taskStore
-	registry  *agents.Registry
-	teaHost   TeaHost
-	herdrHost HerdrHost
-	onUpsert  func(proto.TaskSummary)
-	onRemoved func(taskID, tokenID, cwd string)
+	store                   *taskStore
+	registry                *agents.Registry
+	teaHost                 TeaHost
+	herdrHost               HerdrHost
+	agyTrustedWorktreeRepos []string
+	onUpsert                func(proto.TaskSummary)
+	onRemoved               func(taskID, tokenID, cwd string)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -85,12 +87,13 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		store:        store,
-		registry:     cfg.Registry,
-		teaHost:      cfg.TeaHost,
-		herdrHost:    cfg.HerdrHost,
-		onUpsert:     cfg.OnUpsert,
-		onRemoved:    cfg.OnRemoved,
+		store:                   store,
+		registry:                cfg.Registry,
+		teaHost:                 cfg.TeaHost,
+		herdrHost:               cfg.HerdrHost,
+		agyTrustedWorktreeRepos: append([]string(nil), cfg.AgyTrustedWorktreeRepos...),
+		onUpsert:                cfg.OnUpsert,
+		onRemoved:               cfg.OnRemoved,
 		ctx:          ctx,
 		cancel:       cancel,
 		tasks:        make(map[string]*taskRecord, len(loaded)),

@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1026,5 +1028,189 @@ func TestDaemonSessionListFilteringRemoveAndOSC7501Status(t *testing.T) {
 	_ = json.Unmarshal(rawAll2, &allList2)
 	if len(allList2.Sessions) != 1 || allList2.Sessions[0].ID != "hc:live1" {
 		t.Fatalf("expected hc:done1 removed after session.rm, got %+v", allList2.Sessions)
+	}
+}
+
+type recordingHerdrHCBackend struct {
+	fakeHCBackend
+	runCh chan hcclient.RunParams
+}
+
+func (r *recordingHerdrHCBackend) RunTerminal(ctx context.Context, params hcclient.RunParams) (hcclient.Terminal, error) {
+	term, err := r.fakeHCBackend.RunTerminal(ctx, params)
+	if err == nil && r.runCh != nil {
+		r.runCh <- params
+	}
+	return term, err
+}
+
+func TestDaemonRemoteTaskCreateCannotEnableOrWidenAgyWorktreeTrust(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary required for daemon worktree trust test")
+	}
+	rawDir := shortTempDir(t)
+	dir, err := filepath.EvalSymlinks(rawDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", rawDir, err)
+	}
+	repoDir := filepath.Join(dir, "owner-repo")
+	worktreesDir := filepath.Join(dir, "worktrees")
+	wtDir := filepath.Join(worktreesDir, "wt-1")
+	otherDir := filepath.Join(worktreesDir, "unregistered")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q", repoDir)
+	runGit("-C", repoDir, "-c", "user.name=tester", "-c", "user.email=tester@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	runGit("-C", repoDir, "worktree", "add", "-q", wtDir, "-b", "feat-1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Default daemon (owner has NOT enrolled any repo): remote RPC extra fields MUST NOT inject --settings.
+	disabledHC := &recordingHerdrHCBackend{runCh: make(chan hcclient.RunParams, 2)}
+	dDisabled, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "disabled-daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "disabled-bridge.sock"),
+		HCBackend:      disabledHC,
+		AgentRegistry:  agents.NewRegistry(stubAgentAdapter{name: "agy"}),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New disabled: %v", err)
+	}
+	if err := dDisabled.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start disabled: %v", err)
+	}
+	defer dDisabled.Close()
+
+	adminDisabled, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID: "local", LocalURL: dDisabled.LocalURL(), ConnectCode: dDisabled.StateSnapshot().ConnectCode, IsLocal: true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial disabled admin: %v", err)
+	}
+	defer adminDisabled.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// Send forged extra JSON fields via raw map to prove remote task requests cannot opt in or inject argv.
+	if _, err := adminDisabled.Request(ctx, "task.create", map[string]any{
+		"agent":                   "agy",
+		"backend":                 proto.TaskBackendHerdr,
+		"prompt":                  "remote attempt",
+		"cwd":                     wtDir,
+		"trustedWorkspaces":       []string{wtDir},
+		"settings":                `{"trustedWorkspaces":["` + wtDir + `"]}`,
+		"agyTrustedWorktreeRepos": []string{repoDir},
+		"argv":                    []string{"agy", "--dangerously-skip-permissions"},
+	}); err != nil {
+		t.Fatalf("task.create disabled: %v", err)
+	}
+	select {
+	case params := <-disabledHC.runCh:
+		want := []string{"agy", "--prompt-interactive=remote attempt"}
+		if !slices.Equal(params.Argv, want) {
+			t.Fatalf("disabled daemon injected unexpected argv: got %#v want %#v", params.Argv, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for disabled RunTerminal")
+	}
+
+	// 2. Owner-enrolled daemon with scoped agent token limited to worktreesDir:
+	//    - registered wtDir inside allowedRoots -> gets exact session-only --settings
+	//    - unregistered otherDir inside allowedRoots -> NO --settings
+	//    - owner repoDir outside allowedRoots -> still blocked with forbidden!
+	enabledHC := &recordingHerdrHCBackend{runCh: make(chan hcclient.RunParams, 4)}
+	dEnabled, err := daemon.New(daemon.Options{
+		StatePath:               filepath.Join(dir, "enabled-daemon.json"),
+		BridgeSockPath:          filepath.Join(dir, "enabled-bridge.sock"),
+		HCBackend:               enabledHC,
+		AgentRegistry:           agents.NewRegistry(stubAgentAdapter{name: "agy"}),
+		AgyTrustedWorktreeRepos: []string{repoDir},
+	})
+	if err != nil {
+		t.Fatalf("daemon.New enabled: %v", err)
+	}
+	if err := dEnabled.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start enabled: %v", err)
+	}
+	defer dEnabled.Close()
+
+	adminEnabled, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID: "local", LocalURL: dEnabled.LocalURL(), ConnectCode: dEnabled.StateSnapshot().ConnectCode, IsLocal: true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial enabled admin: %v", err)
+	}
+	defer adminEnabled.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	if _, err := adminEnabled.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label:        "wt-agent",
+		Role:         daemon.RoleAgent,
+		AllowedRoots: []string{worktreesDir},
+	}); err != nil {
+		t.Fatalf("token.create: %v", err)
+	}
+	agentCode := dEnabled.StateSnapshot().Tokens[0].ConnectCode
+	agentClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "agent",
+		LocalURL:    dEnabled.LocalURL() + "?room=" + mustRoutingToken(t, agentCode),
+		ConnectCode: agentCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	defer agentClient.Close()
+
+	// Scoped token targeting enrolled repo outside allowedRoots is STILL forbidden.
+	_, err = agentClient.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "outside", Cwd: repoDir,
+	})
+	var re *hostclient.RPCError
+	if !errors.As(err, &re) || re.Code != "forbidden" {
+		t.Fatalf("expected forbidden outside allowedRoots, got %v", err)
+	}
+
+	// Scoped token targeting registered linked worktree inside allowedRoots gets exact session-only trust.
+	if _, err := agentClient.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "trusted wt", Cwd: wtDir,
+	}); err != nil {
+		t.Fatalf("task.create wtDir: %v", err)
+	}
+	select {
+	case params := <-enabledHC.runCh:
+		wantSettings, _ := json.Marshal(map[string][]string{"trustedWorkspaces": {wtDir}})
+		want := []string{"agy", "--settings", string(wantSettings), "--prompt-interactive=trusted wt"}
+		if !slices.Equal(params.Argv, want) || params.Cwd != wtDir {
+			t.Fatalf("unexpected trusted argv/cwd: argv=%#v cwd=%q wantArgv=%#v", params.Argv, params.Cwd, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for enabled wtDir RunTerminal")
+	}
+
+	// Scoped token targeting unregistered directory inside allowedRoots gets NO --settings.
+	if _, err := agentClient.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "unregistered dir", Cwd: otherDir,
+	}); err != nil {
+		t.Fatalf("task.create otherDir: %v", err)
+	}
+	select {
+	case params := <-enabledHC.runCh:
+		want := []string{"agy", "--prompt-interactive=unregistered dir"}
+		if !slices.Equal(params.Argv, want) {
+			t.Fatalf("unexpected argv for unregistered dir: got %#v want %#v", params.Argv, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for enabled otherDir RunTerminal")
 	}
 }

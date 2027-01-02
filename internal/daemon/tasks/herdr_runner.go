@@ -67,7 +67,7 @@ func (s *herdrTaskState) bufferEarlyLocked(addr string, item earlyHerdrEvent) {
 	s.earlyByAddr[addr] = append(list, item)
 }
 
-func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams) (hcclient.RunParams, error) {
+func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams, trustedCwd, settingsJSON string) (hcclient.RunParams, error) {
 	if req.Agent != "agy" {
 		return hcclient.RunParams{}, fmt.Errorf("%w: backend=herdr is not yet supported for %s (supported: tea, agy); use backend=cli-json", ErrInvalidParams, req.Agent)
 	}
@@ -81,6 +81,11 @@ func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams) (hcclie
 	if model := strings.TrimSpace(req.Model); model != "" {
 		argv = append(argv, "--model", model)
 	}
+	cwd := strings.TrimSpace(req.Cwd)
+	if trustedCwd != "" && settingsJSON != "" {
+		argv = append(argv, "--settings", settingsJSON)
+		cwd = trustedCwd
+	}
 	argv = append(argv, "--prompt-interactive="+req.Prompt)
 	labels := map[string]string{
 		"tea_hc.task_id": taskID,
@@ -93,7 +98,7 @@ func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams) (hcclie
 	return hcclient.RunParams{
 		Argv:     argv,
 		Name:     strings.TrimSpace(req.Name),
-		Cwd:      strings.TrimSpace(req.Cwd),
+		Cwd:      cwd,
 		NoParent: true,
 		NoNotify: true,
 		Keep:     true,
@@ -114,7 +119,13 @@ func (m *Manager) runHerdrTask(taskID, ownerTokenID string, req proto.TaskCreate
 	}()
 
 	m.transitionRunning(taskID)
-	runParams, err := buildHerdrAgentRunParams(taskID, req)
+	var trustedCwd, settingsJSON string
+	if req.Agent == "agy" && req.Backend == proto.TaskBackendHerdr && len(m.agyTrustedWorktreeRepos) > 0 {
+		if cwd, settings, ok := resolveAgyHerdrTrustSettings(runCtx, req.Cwd, m.agyTrustedWorktreeRepos); ok {
+			trustedCwd, settingsJSON = cwd, settings
+		}
+	}
+	runParams, err := buildHerdrAgentRunParams(taskID, req, trustedCwd, settingsJSON)
 	if err != nil {
 		m.finishHerdrTerminalFailure(taskID, err.Error(), nil)
 		return

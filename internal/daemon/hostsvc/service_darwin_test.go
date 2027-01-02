@@ -29,6 +29,9 @@ func TestRenderLaunchdPlistEscapingAndLint(t *testing.T) {
 	if !strings.Contains(plist, `\$VAR`) {
 		t.Fatalf("expected shell-escaped $VAR in plist:\n%s", plist)
 	}
+	if !strings.Contains(plist, "TEA_HC_AGY_TRUSTED_WORKTREE_REPOS") {
+		t.Fatalf("expected launchd env allowlist to include TEA_HC_AGY_TRUSTED_WORKTREE_REPOS:\n%s", plist)
+	}
 	plistPath := filepath.Join(dir, "test.plist")
 	if err := os.WriteFile(plistPath, []byte(plist), 0o600); err != nil {
 		t.Fatalf("write plist: %v", err)

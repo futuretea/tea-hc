@@ -77,8 +77,9 @@ type Options struct {
 	LANAdvertiseURL  string // optional e.g. "ws://192.168.1.10:9443"
 	RelayURL         string // optional e.g. "wss://relay.example.com"
 	RelayAuthToken   string // optional Bearer token for tea-relay
-	TeaBinary        string // default "tea"
-	DisableExec      bool   // disables host.exec (hc machine.exec) RPC
+	TeaBinary               string   // default "tea"
+	DisableExec             bool     // disables host.exec (hc machine.exec) RPC
+	AgyTrustedWorktreeRepos []string // owner-enrolled Git repos eligible for session-only Herdr Agy worktree trust
 	HandshakeTimeout time.Duration
 	MaxDirectConns   int
 	NotifySink       notify.Sink
@@ -159,6 +160,7 @@ func normalizeOptions(opts Options) Options {
 	opts.LocalListenAddr = defaultStr(opts.LocalListenAddr, "127.0.0.1:0")
 	opts.TeaBinary = defaultStr(opts.TeaBinary, "tea")
 	opts.Version = defaultStr(opts.Version, daemonVersion)
+	opts.AgyTrustedWorktreeRepos = append([]string(nil), opts.AgyTrustedWorktreeRepos...)
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = defaultHandshakeTimeout
 	}
