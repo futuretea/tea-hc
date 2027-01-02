@@ -84,7 +84,7 @@ func TestOfflineTokenExpiryQuotaRecovery(t *testing.T) {
 		if _, _, err := daemon.AddScopedTokenToState(statePath, proto.TokenCreateParams{
 			Label:      "ttl-" + string(rune('a'+i)),
 			Role:       daemon.RoleAgent,
-			TTLSeconds: 1,
+			TTLSeconds: 60,
 		}); err != nil {
 			t.Fatalf("AddScopedTokenToState[%d]: %v", i, err)
 		}
@@ -97,8 +97,20 @@ func TestOfflineTokenExpiryQuotaRecovery(t *testing.T) {
 		t.Fatalf("expected 9th active token to fail while 8 are unexpired")
 	}
 
-	// Wait for natural TTL expiration, then creating a 9th must prune expired tokens and succeed.
-	time.Sleep(1150 * time.Millisecond)
+	// Simulate elapsed time in persisted state instead of racing the second-granularity
+	// expiry timestamp against the filesystem writes above.
+	beforeExpiry, err := daemon.LoadState(statePath)
+	if err != nil || len(beforeExpiry.Tokens) != daemon.MaxScopedTokens {
+		t.Fatalf("expected full token quota before expiry: err=%v, count=%d", err, len(beforeExpiry.Tokens))
+	}
+	expiredAt := time.Now().UTC().Add(-time.Second).Format(time.RFC3339)
+	for i := range beforeExpiry.Tokens {
+		beforeExpiry.Tokens[i].ExpiresAt = expiredAt
+	}
+	if err := daemon.SaveState(statePath, beforeExpiry); err != nil {
+		t.Fatalf("persist expired token fixture: %v", err)
+	}
+	// Creating a 9th must prune expired tokens and succeed.
 	tok9, st, err := daemon.AddScopedTokenToState(statePath, proto.TokenCreateParams{
 		Label:      "after-expiry",
 		Role:       daemon.RoleAgent,

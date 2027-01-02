@@ -72,17 +72,17 @@ func (f *fakeHerdrHost) KillHerdrTerminal(_ context.Context, addr string, _ bool
 }
 
 func emitHerdrStatus(mgr *Manager, addr string, turn uint64, st hcclient.HCStatus) {
+	emitHerdrTerminalStatus(mgr, hcclient.Terminal{Address: addr, State: "live"}, turn, st)
+}
+
+func emitHerdrTerminalStatus(mgr *Manager, term hcclient.Terminal, turn uint64, st hcclient.HCStatus) {
 	rawStatus, _ := json.Marshal(st)
 	nowMs := uint64(time.Now().UnixMilli())
-	term := hcclient.Terminal{
-		Address:  addr,
-		State:    "live",
-		Reported: true,
-		Status:   rawStatus,
-		StatusMs: &nowMs,
-		Turn:     turn,
-	}
-	mgr.OnHerdrEvent(hcclient.EventNotification{Kind: "status", Address: addr}, term, true)
+	term.Reported = true
+	term.Status = rawStatus
+	term.StatusMs = &nowMs
+	term.Turn = turn
+	mgr.OnHerdrEvent(hcclient.EventNotification{Kind: "status", Address: term.Address}, term, true)
 }
 
 func TestHerdrAgyLifecycleBlockedResumeAndIdentities(t *testing.T) {
@@ -255,8 +255,11 @@ func TestHerdrAgyLifecycleBlockedResumeAndIdentities(t *testing.T) {
 		t.Fatalf("Create fresh herdr agy: %v", err)
 	}
 	t2 := <-createdCh
-	emitHerdrStatus(mgr, t2.Address, 0, hcclient.HCStatus{State: "working", App: "agy"})
-	emitHerdrStatus(mgr, t2.Address, 1, hcclient.HCStatus{State: "done", App: "agy", Msg: "fresh done"})
+	// The create callback may precede the authoritative RPC return. Preserve
+	// the terminal labels as the real daemon projection does, so pre-bind
+	// events can be buffered and replayed only after the address is confirmed.
+	emitHerdrTerminalStatus(mgr, t2, 0, hcclient.HCStatus{State: "working", App: "agy"})
+	emitHerdrTerminalStatus(mgr, t2, 1, hcclient.HCStatus{State: "done", App: "agy", Msg: "fresh done"})
 	wFresh, err := mgr.Wait(context.Background(), fresh.Task.ID, scope, 2*time.Second)
 	if err != nil || wFresh.Task.Status != proto.TaskStatusSucceeded {
 		t.Fatalf("fresh herdr task failed: %+v err=%v", wFresh, err)
