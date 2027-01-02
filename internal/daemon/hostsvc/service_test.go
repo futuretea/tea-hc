@@ -35,7 +35,15 @@ func TestEnvConfigPermissionsPreservationAndValidation(t *testing.T) {
 		t.Fatalf("expected 0600 daemon.env, got err=%v mode=%v", err, info.Mode().Perm())
 	}
 
-	// Updating relay URL without passing RelayAuthToken MUST preserve existing token.
+	// Updating relay URL without passing RelayAuthToken MUST preserve existing token
+	// and owner-managed TEA_HC_AGY_TRUSTED_WORKTREE_REPOS entries in daemon.env.
+	existingRaw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read daemon.env: %v", err)
+	}
+	if err := os.WriteFile(envPath, append(existingRaw, []byte("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS=/srv/repos/alpha:/srv/repos/beta\n")...), 0o600); err != nil {
+		t.Fatalf("append owner repo config: %v", err)
+	}
 	meta2, err := hostsvc.SaveEnvConfig(envPath, hostsvc.EnvUpdate{
 		RelayURL:      strPtr("wss://relay2.example.com"),
 		DesktopNotify: boolPtr(true),
@@ -45,6 +53,13 @@ func TestEnvConfigPermissionsPreservationAndValidation(t *testing.T) {
 	}
 	if !meta2.RelayTokenSet || meta2.RelayURL != "wss://relay2.example.com" || !meta2.DesktopNotify {
 		t.Fatalf("expected preserved token & updated fields, got %+v", meta2)
+	}
+	afterRaw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read daemon.env after update: %v", err)
+	}
+	if !strings.Contains(string(afterRaw), "TEA_HC_AGY_TRUSTED_WORKTREE_REPOS=/srv/repos/alpha:/srv/repos/beta\n") {
+		t.Fatalf("expected TEA_HC_AGY_TRUSTED_WORKTREE_REPOS preserved in daemon.env, got:\n%s", afterRaw)
 	}
 
 	// Explicit ClearRelayToken clears the stored secret.

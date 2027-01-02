@@ -57,7 +57,7 @@ func RenderLaunchdPlist(paths Paths, binPath string) (string, error) {
 	if paths.StatePath != "" && paths.StatePath != daemon.DefaultStatePath() {
 		stateArg = ` --state "` + shellDoubleQuote(paths.StatePath) + `"`
 	}
-	shCmd := `env_file="` + shellDoubleQuote(paths.EnvPath) + `"; if [ -f "$env_file" ] && [ ! -L "$env_file" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; esac; key="${line%%=*}"; val="${line#*=}"; case "$key" in TEA_RELAY_URL|TEA_RELAY_AUTH_TOKEN|TEA_HC_NOTIFY_WEBHOOK|TEA_HC_PREVENT_SLEEP|TEA_HC_NO_DESKTOP_NOTIFY|HC_SOCKET|HC_SESSION|PATH) export "$key=$val" ;; esac; done < "$env_file"; fi; exec "` + shellDoubleQuote(binPath) + `" daemon` + stateArg
+	shCmd := `env_file="` + shellDoubleQuote(paths.EnvPath) + `"; if [ -f "$env_file" ] && [ ! -L "$env_file" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; esac; key="${line%%=*}"; val="${line#*=}"; case "$key" in TEA_RELAY_URL|TEA_RELAY_AUTH_TOKEN|TEA_HC_NOTIFY_WEBHOOK|TEA_HC_PREVENT_SLEEP|TEA_HC_NO_DESKTOP_NOTIFY|TEA_HC_AGY_TRUSTED_WORKTREE_REPOS|HC_SOCKET|HC_SESSION|PATH) export "$key=$val" ;; esac; done < "$env_file"; fi; exec "` + shellDoubleQuote(binPath) + `" daemon` + stateArg
 	defaultPath := BuildCapturedPATH("")
 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>

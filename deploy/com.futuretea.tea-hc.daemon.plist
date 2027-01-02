@@ -29,7 +29,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>env_file="$HOME/.config/tea-hc/daemon.env"; if [ -f "$env_file" ] &amp;&amp; [ ! -L "$env_file" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; esac; key="${line%%=*}"; val="${line#*=}"; case "$key" in TEA_RELAY_URL|TEA_RELAY_AUTH_TOKEN|TEA_HC_NOTIFY_WEBHOOK|HC_SOCKET|HC_SESSION|PATH) export "$key=$val" ;; esac; done &lt; "$env_file"; fi; exec "$HOME/.local/bin/tea-hc" daemon</string>
+    <string>env_file="$HOME/.config/tea-hc/daemon.env"; if [ -f "$env_file" ] &amp;&amp; [ ! -L "$env_file" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; esac; key="${line%%=*}"; val="${line#*=}"; case "$key" in TEA_RELAY_URL|TEA_RELAY_AUTH_TOKEN|TEA_HC_NOTIFY_WEBHOOK|TEA_HC_PREVENT_SLEEP|TEA_HC_NO_DESKTOP_NOTIFY|TEA_HC_AGY_TRUSTED_WORKTREE_REPOS|HC_SOCKET|HC_SESSION|PATH) export "$key=$val" ;; esac; done &lt; "$env_file"; fi; exec "$HOME/.local/bin/tea-hc" daemon</string>
   </array>
 
   <key>RunAtLoad</key>

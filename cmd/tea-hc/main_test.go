@@ -105,6 +105,54 @@ func TestParseDaemonOptionsValidation(t *testing.T) {
 	if _, _, err := parseDaemonOptions([]string{"-notify-webhook", "ftp://bad.example.com"}, logger); err == nil {
 		t.Fatalf("expected error on invalid webhook scheme")
 	}
+
+	// Default Agy trusted worktree repos is empty/off.
+	t.Setenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", "")
+	optsDefault, _, err := parseDaemonOptions(nil, logger)
+	if err != nil {
+		t.Fatalf("parseDaemonOptions default: %v", err)
+	}
+	if len(optsDefault.AgyTrustedWorktreeRepos) != 0 {
+		t.Fatalf("expected default AgyTrustedWorktreeRepos empty, got %#v", optsDefault.AgyTrustedWorktreeRepos)
+	}
+
+	// Env var populates AgyTrustedWorktreeRepos with deduplication.
+	t.Setenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", "/srv/repos/alpha:/srv/repos/beta:/srv/repos/alpha:")
+	optsEnv, _, err := parseDaemonOptions(nil, logger)
+	if err != nil {
+		t.Fatalf("parseDaemonOptions env: %v", err)
+	}
+	if len(optsEnv.AgyTrustedWorktreeRepos) != 2 || optsEnv.AgyTrustedWorktreeRepos[0] != "/srv/repos/alpha" || optsEnv.AgyTrustedWorktreeRepos[1] != "/srv/repos/beta" {
+		t.Fatalf("unexpected env AgyTrustedWorktreeRepos: %#v", optsEnv.AgyTrustedWorktreeRepos)
+	}
+
+	// Explicit repeatable CLI flags override env var.
+	optsFlag, _, err := parseDaemonOptions([]string{
+		"--agy-trusted-worktree-repo", "/srv/repos/gamma",
+		"--agy-trusted-worktree-repo", "/srv/repos/delta",
+	}, logger)
+	if err != nil {
+		t.Fatalf("parseDaemonOptions flag: %v", err)
+	}
+	if len(optsFlag.AgyTrustedWorktreeRepos) != 2 || optsFlag.AgyTrustedWorktreeRepos[0] != "/srv/repos/gamma" || optsFlag.AgyTrustedWorktreeRepos[1] != "/srv/repos/delta" {
+		t.Fatalf("unexpected flag AgyTrustedWorktreeRepos: %#v", optsFlag.AgyTrustedWorktreeRepos)
+	}
+
+	// Reject relative paths, empty explicit flag, and control characters.
+	if _, _, err := parseDaemonOptions([]string{"--agy-trusted-worktree-repo", "relative/repo"}, logger); err == nil {
+		t.Fatalf("expected error on relative --agy-trusted-worktree-repo")
+	}
+	if _, _, err := parseDaemonOptions([]string{"--agy-trusted-worktree-repo", ""}, logger); err == nil {
+		t.Fatalf("expected error on empty --agy-trusted-worktree-repo")
+	}
+	t.Setenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", "/srv/repos/good:bad/relative")
+	if _, _, err := parseDaemonOptions(nil, logger); err == nil {
+		t.Fatalf("expected error on relative path in TEA_HC_AGY_TRUSTED_WORKTREE_REPOS")
+	}
+	t.Setenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", "/srv/repos/good\nEVIL=1")
+	if _, _, err := parseDaemonOptions(nil, logger); err == nil {
+		t.Fatalf("expected error on control char in TEA_HC_AGY_TRUSTED_WORKTREE_REPOS")
+	}
 }
 
 func TestRunAuditCLIAndDaemonSubcommands(t *testing.T) {

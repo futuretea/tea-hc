@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -93,6 +94,8 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
 	disableExec := fs.Bool("disable-exec", false, "disable remote host.exec (hc machine.exec) RPC")
+	var agyTrustedReposFlag stringListFlag
+	fs.Var(&agyTrustedReposFlag, "agy-trusted-worktree-repo", "owner-approved non-bare Git repository root whose registered worktrees may receive session-only Herdr Agy trust (repeatable; defaults to TEA_HC_AGY_TRUSTED_WORKTREE_REPOS)")
 	preventSleep := fs.Bool("prevent-sleep", envBool("TEA_HC_PREVENT_SLEEP"), "prevent macOS idle sleep while daemon runs (caffeinate -i)")
 	noDesktopNotify := fs.Bool("no-desktop-notify", envBool("TEA_HC_NO_DESKTOP_NOTIFY"), "disable native macOS approval notifications")
 	auditLogPath := fs.String("audit-log", audit.DefaultLogPath(), "0600 JSONL audit log path (empty disables audit logging)")
@@ -100,6 +103,10 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 		return daemon.Options{}, false, err
 	}
 
+	agyTrustedRepos, err := resolveAgyTrustedWorktreeRepos(agyTrustedReposFlag, os.Getenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS"))
+	if err != nil {
+		return daemon.Options{}, false, err
+	}
 	sink, err := buildDaemonNotifySink(*webhookURL, *noDesktopNotify)
 	if err != nil {
 		return daemon.Options{}, false, err
@@ -109,22 +116,77 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 		return daemon.Options{}, false, err
 	}
 	return daemon.Options{
-		StatePath:       *statePath,
-		BridgeSockPath:  *bridgeSock,
-		HCSocketPath:    *hcSock,
-		LocalListenAddr: *localAddr,
-		LANListenAddr:   *lanAddr,
-		LANAdvertiseURL: *lanURL,
-		RelayURL:        *relayURL,
-		RelayAuthToken:  *relayToken,
-		TeaBinary:       *teaBin,
-		DisableExec:     *disableExec,
-		NotifySink:      sink,
-		AuditLogger:     auditLogger,
-		AuditLogPath:    cleanAuditPath,
-		Version:         appVersion,
-		Logger:          logger,
+		StatePath:               *statePath,
+		BridgeSockPath:          *bridgeSock,
+		HCSocketPath:            *hcSock,
+		LocalListenAddr:         *localAddr,
+		LANListenAddr:           *lanAddr,
+		LANAdvertiseURL:         *lanURL,
+		RelayURL:                *relayURL,
+		RelayAuthToken:          *relayToken,
+		TeaBinary:               *teaBin,
+		DisableExec:             *disableExec,
+		AgyTrustedWorktreeRepos: agyTrustedRepos,
+		NotifySink:              sink,
+		AuditLogger:             auditLogger,
+		AuditLogPath:            cleanAuditPath,
+		Version:                 appVersion,
+		Logger:                  logger,
 	}, *preventSleep, nil
+}
+
+type stringListFlag struct {
+	values []string
+	set    bool
+}
+
+func (f *stringListFlag) String() string {
+	return strings.Join(f.values, string(os.PathListSeparator))
+}
+
+func (f *stringListFlag) Set(val string) error {
+	f.set = true
+	f.values = append(f.values, val)
+	return nil
+}
+
+func resolveAgyTrustedWorktreeRepos(flagVals stringListFlag, envRaw string) ([]string, error) {
+	if flagVals.set {
+		return validateTrustedRepoList("--agy-trusted-worktree-repo", flagVals.values, false)
+	}
+	if strings.ContainsAny(envRaw, "\x00\r\n") {
+		return nil, errors.New("invalid TEA_HC_AGY_TRUSTED_WORKTREE_REPOS: control characters not allowed")
+	}
+	if strings.TrimSpace(envRaw) == "" {
+		return nil, nil
+	}
+	return validateTrustedRepoList("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", filepath.SplitList(envRaw), true)
+}
+
+func validateTrustedRepoList(source string, rawList []string, skipEmpty bool) ([]string, error) {
+	out := make([]string, 0, len(rawList))
+	seen := make(map[string]struct{}, len(rawList))
+	for _, raw := range rawList {
+		if strings.ContainsAny(raw, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid %s: control characters not allowed", source)
+		}
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			if skipEmpty {
+				continue
+			}
+			return nil, fmt.Errorf("invalid %s: empty repository path", source)
+		}
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("invalid %s %q: absolute repository path required", source, p)
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func buildDaemonNotifySink(webhookURL string, noDesktopNotify bool) (notify.Sink, error) {
