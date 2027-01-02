@@ -36,10 +36,19 @@ func (s *Server) toolAsk(ctx context.Context, args json.RawMessage) (string, boo
 	}
 	agentName := strings.ToLower(strings.TrimSpace(p.Agent))
 	if agentName == "" {
-		agentName = "tea"
+		agentName = "auto"
 	}
 	if agentName == "auto" {
-		agentName = s.resolveMCPAutoAgent(ctx)
+		sid := strings.TrimSpace(p.SessionID)
+		if sid != "" {
+			if strings.HasPrefix(sid, "hc:") || strings.HasPrefix(sid, "tea:") {
+				agentName = "tea"
+			} else {
+				return "agent is required when resuming a non-tea sessionId (e.g. agent=\"codex\")", true
+			}
+		} else {
+			agentName = s.resolveMCPAutoAgent(ctx)
+		}
 	}
 	if agentName != "tea" {
 		return s.toolAdapterAsk(ctx, agentName, p)

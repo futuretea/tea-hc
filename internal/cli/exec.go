@@ -166,6 +166,20 @@ func emitExecPlain(res proto.HostExecResult, outBytes, errBytes []byte, stdio IO
 	return *res.ExitCode
 }
 
+func resolveAskAgent(ctx context.Context, tc *targetConn, g globalOpts, opts askOpts, stdio IO) (string, int) {
+	if opts.agent != "auto" {
+		return opts.agent, ExitOK
+	}
+	if opts.sessionID == "" {
+		return resolveAutoAgent(ctx, tc, g), ExitOK
+	}
+	if strings.HasPrefix(opts.sessionID, "hc:") || strings.HasPrefix(opts.sessionID, "tea:") {
+		return "tea", ExitOK
+	}
+	fmt.Fprintln(stdio.Stderr, "tea-hc ask: --agent is required when resuming a non-tea --session ID (e.g. --agent codex --session <id>)")
+	return "", ExitUsage
+}
+
 func resolveAutoAgent(ctx context.Context, tc *targetConn, g globalOpts) string {
 	rctx, cancel := rpcContext(ctx, g, 5*time.Second)
 	defer cancel()

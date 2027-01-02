@@ -71,7 +71,7 @@ tea-hc hosts --json
 tea-hc --host dev-mac doctor --json
 tea-hc --host dev-mac info --json
 tea-hc --host dev-mac exec --cwd /srv/app -- git status -s
-tea-hc --host dev-mac ask --agent auto --cwd /srv/app --json "Summarize failing tests and propose a minimal fix"
+tea-hc --host dev-mac ask --cwd /srv/app --json "Summarize failing tests and propose a minimal fix"
 tea-hc --host dev-mac ask --agent codex --cwd /srv/app --json "Review internal/auth"
 tea-hc --host dev-mac cp ./patch.diff :/srv/app/patch.diff --overwrite --json
 tea-hc --host dev-mac ls --json            # active sessions only (--all includes finished)

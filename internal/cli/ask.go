@@ -43,9 +43,9 @@ func cmdAsk(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	}
 	defer tc.client.Close()
 
-	agentName := opts.agent
-	if agentName == "auto" {
-		agentName = resolveAutoAgent(ctx, tc, g)
+	agentName, code := resolveAskAgent(ctx, tc, g, opts, stdio)
+	if code != ExitOK {
+		return code
 	}
 	if agentName != "tea" {
 		opts.agent = agentName
@@ -62,7 +62,7 @@ func cmdAsk(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	fs := newSubFlagSet("ask", g, stdio.Stderr)
 	var o askOpts
-	fs.StringVar(&o.agent, "agent", "tea", "target agent adapter (tea, codex, kimi, agy, claude, acp:<name>, or auto)")
+	fs.StringVar(&o.agent, "agent", "auto", "target agent adapter (auto [default], tea, codex, kimi, agy, claude, acp:<name>)")
 	fs.StringVar(&o.model, "model", "", "optional model ID override (for non-tea CLI/ACP adapters)")
 	fs.StringVar(&o.cwd, "cwd", "", "working directory on remote host")
 	fs.StringVar(&o.sessionID, "session", "", "reuse an existing agent session/thread ID")
@@ -73,7 +73,7 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	if err != nil {
 		return askOpts{}, ExitUsage
 	}
-	o.agent = firstNonEmpty(strings.ToLower(o.agent), "tea")
+	o.agent = firstNonEmpty(strings.ToLower(o.agent), "auto")
 	o.model = strings.TrimSpace(o.model)
 	o.cwd = strings.TrimSpace(o.cwd)
 	o.sessionID = strings.TrimSpace(o.sessionID)

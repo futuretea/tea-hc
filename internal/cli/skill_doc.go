@@ -46,7 +46,7 @@ CORE COMMANDS (herdr-only & agents)
   rm                   Remove a finished terminal record (requires --yes)
 
 AGENT SESSION COMMANDS
-  ask                  Delegate a coding task to a remote agent (--agent tea|codex|kimi|agy|claude|acp:<name>|auto)
+  ask                  Delegate a coding task to a remote agent (--agent auto|tea|codex|kimi|agy|claude|acp:<name>, default auto)
   history              Read structured tea session transcript
   abort                Abort a running tea turn
   respond              Respond to a pending tea interaction
@@ -86,7 +86,7 @@ var subcommandHelp = map[string]string{
 	"hosts":     "Usage: tea-hc hosts [--json]\n",
 	"host":      "Usage:\n  tea-hc host add <alias> (--uri-stdin | --uri <uri> | env TEA_HC_PAIR_URI) [--overwrite] [--json]\n  tea-hc host rm <alias|id> --yes [--json]\n",
 	"ls":        "Usage: tea-hc ls [--all] [--host <alias>] [--json]\n",
-	"ask":       "Usage: tea-hc ask [--agent tea|codex|kimi|agy|claude|acp:<name>|auto] [--model <id>] [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
+	"ask":       "Usage: tea-hc ask [--agent auto|tea|codex|kimi|agy|claude|acp:<name>] [--model <id>] [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
 	"new":       "Usage: tea-hc new [--kind shell|tea] [--cwd <dir>] [--name <name>] [--cmd <line> | -- <argv...>] [--json]\n",
 	"kill":      "Usage: tea-hc kill <id> --yes [--rm] [--json]\n",
 	"rm":        "Usage: tea-hc rm <id> --yes [--json]\n",
@@ -237,7 +237,7 @@ tea-hc --host '%s' info --json
 `+"```"+`
 
 Rules:
-- ALWAYS pass `+"`--host %s`"+` on every tea-hc command (e.g. `+"`tea-hc --host %s exec ...`"+`, `+"`tea-hc --host %s ask --agent auto ...`"+`, `+"`tea-hc --host %s cp ...`"+`) so you never accidentally operate on another configured machine.
+- ALWAYS pass `+"`--host %s`"+` on every tea-hc command (e.g. `+"`tea-hc --host %s exec ...`"+`, `+"`tea-hc --host %s ask ...`"+`, `+"`tea-hc --host %s cp ...`"+`) so you never accidentally operate on another configured machine.
 - If `+"`host add %s`"+` fails with an alias conflict, pick a distinct alias (or ask me before passing `+"`--overwrite`"+`).
 - After `+"`info --json`"+` succeeds, note `+"`capabilities`"+`, `+"`allowedRoots`"+`, and `+"`availableAgents`"+`, follow `+"`tea-hc --skill`"+`, and wait for my task.
 `, alias, res.Token.Role, caps, roots, expires, minVer, minVer, uri, alias, alias, alias, alias, alias, alias, alias, alias), nil

@@ -15,7 +15,7 @@ Operate one or more remote machines running `herdr` (`hc`) + `tea-hc daemon` (wi
 | Diagnose remote relay + E2E link | `tea-hc --host <alias> doctor --json` |
 | Inspect role, capabilities, roots & installed agents | `tea-hc --host <alias> info --json` |
 | Quick shell / git / read-only check | `tea-hc --host <alias> exec --cwd <dir> -- <cmd...>` |
-| Delegate a coding/analysis task to a remote agent | `tea-hc --host <alias> ask --agent auto --cwd <dir> "<task>"` |
+| Delegate a coding/analysis task to a remote agent | `tea-hc --host <alias> ask --cwd <dir> "<task>"` |
 | Upload or download files (up to 64 MiB, SHA-256 verified) | `tea-hc --host <alias> cp <local> :<remote>` / `:<remote> <local>` |
 | Long-lived interactive shell / TUI | `tea-hc --host <alias> new` -> `send` -> `wait --output <marker>` -> `read` -> `kill --yes` |
 
@@ -57,20 +57,17 @@ tea-hc --host <alias> exec --cwd /path/to/repo --cmd 'rg -n "TODO" internal/ | h
 ```
 Pipe multiline input via `--stdin`.
 
-### B. Delegate Coding Tasks (`ask --agent`)
+### B. Delegate Coding Tasks (`ask`)
 ```sh
-# Default (--agent tea): native hc-bridge session, full interactive approvals
-tea-hc --host <alias> ask --cwd /path/to/repo "Summarize failing tests and propose a minimal fix"
+# Default (--agent auto): picks tea when installed (full interactive approvals), else first available CLI agent (codex/kimi/agy/claude)
+tea-hc --host <alias> ask --cwd /path/to/repo --json "Summarize failing tests and propose a minimal fix"
 
-# Auto-select best installed agent (prefers tea when available, else codex/kimi/agy/claude)
-tea-hc --host <alias> ask --agent auto --cwd /path/to/repo --json "Inspect internal/auth"
-
-# Target a specific agent adapter (codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw)
+# Target a specific agent adapter (tea, codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw)
 tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --json "Review recent diff"
 tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --session <sessionId> --json "Apply fix #1"
 
 # Keep tea session alive for follow-up turns
-tea-hc --host <alias> ask --cwd /path/to/repo --keep "Inspect internal/auth"
+tea-hc --host <alias> ask --agent tea --cwd /path/to/repo --keep "Inspect internal/auth"
 tea-hc --host <alias> ask --session hc:t2 "Now add unit tests for token expiry"
 ```
 - **Approvals & exit code `4`**:
