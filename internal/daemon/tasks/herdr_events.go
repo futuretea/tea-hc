@@ -233,6 +233,7 @@ func joinHerdrDetail(title, msg string) string {
 func (m *Manager) handleHerdrWorking(st *herdrTaskState) {
 	m.mu.Lock()
 	st.sawWorking = true
+	st.lastState = "working"
 	rec := m.tasks[st.taskID]
 	if rec == nil || proto.IsTerminalTaskStatus(rec.Detail.Status) {
 		m.mu.Unlock()
@@ -287,6 +288,7 @@ func (m *Manager) handleHerdrBlocked(st *herdrTaskState, term hcclient.Terminal,
 		m.mu.Unlock()
 		return
 	}
+	st.lastState = "blocked"
 	rec.Detail.Status = proto.TaskStatusPendingInteraction
 	rec.Detail.PendingRequestID = ""
 	rec.Detail.PendingDetail = truncateUTF8Prefix(detail, maxTaskErrorBytes, "...")
@@ -302,33 +304,26 @@ func (m *Manager) handleHerdrBlocked(st *herdrTaskState, term hcclient.Terminal,
 
 func (m *Manager) handleHerdrIdle(st *herdrTaskState) {
 	m.mu.Lock()
-	sawWorking := st.sawWorking
-	addr := st.addr
+	st.lastState = "idle"
 	rec := m.tasks[st.taskID]
 	if rec == nil || proto.IsTerminalTaskStatus(rec.Detail.Status) {
 		m.mu.Unlock()
 		return
 	}
-	if !sawWorking {
-		changed := clearPendingForStartupIdleLocked(&rec.Detail)
-		if changed {
-			_ = m.saveLocked()
-		}
-		sum := rec.Detail.TaskSummary
-		m.mu.Unlock()
-		if changed {
-			m.emitUpsert(sum)
-		}
-		return
+	// OSC 7501 idle alone is neither success nor conclusive failure, even after working:
+	// interactive agents may emit transient idle before reporting structured done.
+	changed := clearPendingForIdleLocked(&rec.Detail)
+	if changed {
+		_ = m.saveLocked()
 	}
+	sum := rec.Detail.TaskSummary
 	m.mu.Unlock()
-
-	msg := fmt.Sprintf("agent returned to idle without reporting structured done status; inspect Herdr terminal hc:%s", addr)
-	m.finishHerdrTerminalFailure(st.taskID, msg, nil)
-	st.closeDone()
+	if changed {
+		m.emitUpsert(sum)
+	}
 }
 
-func clearPendingForStartupIdleLocked(d *proto.TaskDetail) bool {
+func clearPendingForIdleLocked(d *proto.TaskDetail) bool {
 	if d.Status != proto.TaskStatusPendingInteraction {
 		return false
 	}
@@ -346,6 +341,7 @@ func (m *Manager) handleHerdrDone(st *herdrTaskState, term hcclient.Terminal, pa
 		m.mu.Unlock()
 		return
 	}
+	st.lastState = "done"
 	rec := m.tasks[st.taskID]
 	if rec == nil || proto.IsTerminalTaskStatus(rec.Detail.Status) {
 		m.mu.Unlock()
@@ -375,16 +371,21 @@ func (m *Manager) handleHerdrEnded(st *herdrTaskState, reason string, exitCode *
 	addr := st.addr
 	sawReported := st.sawReported
 	sawWorking := st.sawWorking
+	lastState := st.lastState
 	m.mu.Unlock()
 
 	var msg string
 	switch {
 	case reason == "lost":
 		msg = fmt.Sprintf("herdr terminal hc:%s was lost before reporting structured done status", addr)
+	case reason == "removed":
+		msg = fmt.Sprintf("herdr terminal hc:%s was removed without reporting structured done status", addr)
 	case !sawReported:
 		msg = fmt.Sprintf("herdr terminal hc:%s exited without reporting any structured OSC 7501 status", addr)
 	case !sawWorking:
 		msg = fmt.Sprintf("herdr terminal hc:%s exited before reporting work start", addr)
+	case lastState == "idle":
+		msg = fmt.Sprintf("herdr terminal hc:%s exited after returning to idle without reporting structured done status", addr)
 	default:
 		msg = fmt.Sprintf("herdr terminal hc:%s exited without reporting structured done status", addr)
 	}

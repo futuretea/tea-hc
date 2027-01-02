@@ -229,6 +229,11 @@ func TestHerdrAgyLifecycleBlockedResumeAndIdentities(t *testing.T) {
 		t.Fatalf("post-trust startup idle must return to running, got %+v", cur)
 	}
 	emitHerdrStatus(mgr, term.Address, 0, hcclient.HCStatus{State: "working", App: "agy", Title: "Fix auth", Msg: "Running tests"})
+	// Real interactive Agy may report idle immediately before its structured done signal.
+	emitHerdrStatus(mgr, term.Address, 0, hcclient.HCStatus{State: "idle", App: "agy"})
+	if cur, _ := mgr.Get(created.Task.ID, scope); cur.Status != proto.TaskStatusRunning {
+		t.Fatalf("transient idle after working must not settle task before done: status=%s error=%q", cur.Status, cur.Error)
+	}
 	emitHerdrStatus(mgr, term.Address, 1, hcclient.HCStatus{State: "done", App: "agy", Title: "Fix auth", Msg: "All 42 checks passed"})
 
 	wDone, err := mgr.Wait(context.Background(), created.Task.ID, scope, 2*time.Second)
@@ -294,13 +299,45 @@ func TestHerdrAgyFailClosedSignals(t *testing.T) {
 			wantErrSub: "without reporting structured done",
 		},
 		{
-			name: "working-then-idle-without-done-fails",
+			name:       "working-then-idle-without-done-times-out",
+			timeoutSec: 1,
 			drive: func(mgr *Manager, addr string) {
 				emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "working", App: "agy"})
 				emitHerdrStatus(mgr, addr, 1, hcclient.HCStatus{State: "idle", App: "agy"})
 			},
+			wantStatus: proto.TaskStatusTimedOut,
+			wantErrSub: "returned to idle without reporting structured osc 7501 done",
+		},
+		{
+			name: "working-then-idle-then-exit-0-fails",
+			drive: func(mgr *Manager, addr string) {
+				emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "working", App: "agy"})
+				emitHerdrStatus(mgr, addr, 1, hcclient.HCStatus{State: "idle", App: "agy"})
+				code := 0
+				mgr.OnHerdrEvent(hcclient.EventNotification{Kind: "finished", Address: addr}, hcclient.Terminal{Address: addr, State: "finished", ExitCode: &code}, true)
+			},
 			wantStatus: proto.TaskStatusFailed,
-			wantErrSub: "returned to idle without reporting structured done",
+			wantErrSub: "after returning to idle without reporting structured done",
+		},
+		{
+			name: "working-then-idle-then-error-fails",
+			drive: func(mgr *Manager, addr string) {
+				emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "working", App: "agy"})
+				emitHerdrStatus(mgr, addr, 1, hcclient.HCStatus{State: "idle", App: "agy"})
+				emitHerdrStatus(mgr, addr, 1, hcclient.HCStatus{State: "error", App: "agy", Msg: "backend rejected request"})
+			},
+			wantStatus: proto.TaskStatusFailed,
+			wantErrSub: "backend rejected request",
+		},
+		{
+			name: "working-then-idle-then-lost-fails",
+			drive: func(mgr *Manager, addr string) {
+				emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "working", App: "agy"})
+				emitHerdrStatus(mgr, addr, 1, hcclient.HCStatus{State: "idle", App: "agy"})
+				mgr.OnHerdrEvent(hcclient.EventNotification{Kind: "lost", Address: addr}, hcclient.Terminal{Address: addr, State: "lost"}, true)
+			},
+			wantStatus: proto.TaskStatusFailed,
+			wantErrSub: "was lost before reporting structured done",
 		},
 		{
 			name: "osc7501-error-fails",
@@ -364,6 +401,11 @@ func TestHerdrAgyFailClosedSignals(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			tc.drive(mgr, addr)
+			if tc.wantStatus == proto.TaskStatusTimedOut {
+				if cur, _ := mgr.Get(c.Task.ID, scope); cur.Status != proto.TaskStatusRunning {
+					t.Fatalf("expected task to remain running before timeout, got status=%q err=%q", cur.Status, cur.Error)
+				}
+			}
 			w, err := mgr.Wait(context.Background(), c.Task.ID, scope, 4*time.Second)
 			if err != nil {
 				t.Fatalf("Wait: %v", err)
@@ -374,8 +416,133 @@ func TestHerdrAgyFailClosedSignals(t *testing.T) {
 			if !strings.Contains(strings.ToLower(w.Task.Error), strings.ToLower(tc.wantErrSub)) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantErrSub, w.Task.Error)
 			}
+			if !strings.Contains(w.Task.Error, "hc:"+addr) && tc.wantStatus == proto.TaskStatusTimedOut {
+				t.Fatalf("expected timeout error to reference Herdr terminal hc:%s, got %q", addr, w.Task.Error)
+			}
 		})
 	}
+}
+
+func TestHerdrAgyTransientIdleStateMachine(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	reg := newTestRegistryWithBin(t, binDir, `true`, "")
+	scope := AccessScope{Role: "admin", TokenID: "primary"}
+
+	// 1. working -> blocked -> idle resumes to running, ignores foreign duplicate-label done, then authoritative done succeeds.
+	t.Run("working-blocked-idle-resume-and-foreign-isolation", func(t *testing.T) {
+		host := &fakeHerdrHost{available: true}
+		createdCh := make(chan hcclient.Terminal, 1)
+		host.onCreate = func(term hcclient.Terminal, _ hcclient.RunParams) { createdCh <- term }
+		mgr, err := NewManager(Config{Dir: filepath.Join(dir, "t-resume"), Registry: reg, HerdrHost: host})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+
+		c, err := mgr.Create("primary", proto.TaskCreateParams{
+			Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "resume after idle", TimeoutSec: 15,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		term := <-createdCh
+		for range 40 {
+			if d, _ := mgr.Get(c.Task.ID, scope); d.HCTerminalID != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		emitHerdrStatus(mgr, term.Address, 0, hcclient.HCStatus{State: "working", App: "agy", Msg: "step 1"})
+		emitHerdrStatus(mgr, term.Address, 0, hcclient.HCStatus{State: "blocked", Kind: "permission", App: "agy", Msg: "allow write?"})
+		wBlocked, err := mgr.Wait(context.Background(), c.Task.ID, scope, 2*time.Second)
+		if err != nil || wBlocked.Done || wBlocked.Task.Status != proto.TaskStatusPendingInteraction {
+			t.Fatalf("expected pending_interaction after working->blocked, got %+v err=%v", wBlocked, err)
+		}
+
+		// Resolving the prompt may emit idle before done (or working); task must resume running, never fail or succeed early.
+		emitHerdrStatus(mgr, term.Address, 0, hcclient.HCStatus{State: "idle", App: "agy"})
+		cur, err := mgr.Get(c.Task.ID, scope)
+		if err != nil || cur.Status != proto.TaskStatusRunning || cur.PendingDetail != "" || len(cur.PendingInteraction) != 0 {
+			t.Fatalf("post-working blocked->idle must resume running and clear pending interaction, got %+v err=%v", cur, err)
+		}
+
+		// Foreign terminal carrying duplicate task label must not settle while awaiting done after idle.
+		foreign := term
+		foreign.Address = "t999"
+		foreign.Reported = true
+		foreign.Turn = 1
+		foreign.Status, _ = json.Marshal(hcclient.HCStatus{State: "done", App: "agy", Msg: "foreign spoof"})
+		mgr.OnHerdrEvent(hcclient.EventNotification{Kind: "status", Address: foreign.Address}, foreign, true)
+		if cur, _ := mgr.Get(c.Task.ID, scope); cur.Status != proto.TaskStatusRunning {
+			t.Fatalf("foreign done after idle must be ignored, got %+v", cur)
+		}
+
+		// Authoritative done delivered via snapshot reconciliation still succeeds with exact reply.
+		rawDone, _ := json.Marshal(hcclient.HCStatus{State: "done", App: "agy", Msg: "synthetic-ok-line"})
+		mgr.OnHerdrSnapshot([]hcclient.Terminal{{
+			Address:  term.Address,
+			State:    "live",
+			Reported: true,
+			Turn:     1,
+			Status:   rawDone,
+			Labels:   term.Labels,
+		}})
+		wDone, err := mgr.Wait(context.Background(), c.Task.ID, scope, 2*time.Second)
+		if err != nil || !wDone.Done || wDone.Task.Status != proto.TaskStatusSucceeded || wDone.Task.Reply != "synthetic-ok-line" {
+			t.Fatalf("expected authoritative done via snapshot after idle to succeed, got %+v err=%v", wDone, err)
+		}
+	})
+
+	// 2. working -> idle remains cancelable and stops the bound Herdr terminal cleanly.
+	t.Run("working-idle-then-cancel", func(t *testing.T) {
+		host := &fakeHerdrHost{available: true}
+		createdCh := make(chan string, 1)
+		host.onCreate = func(term hcclient.Terminal, _ hcclient.RunParams) { createdCh <- term.Address }
+		mgr, err := NewManager(Config{Dir: filepath.Join(dir, "t-cancel"), Registry: reg, HerdrHost: host})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+
+		c, err := mgr.Create("primary", proto.TaskCreateParams{
+			Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "cancel after idle", TimeoutSec: 30,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		addr := <-createdCh
+		for range 40 {
+			if d, _ := mgr.Get(c.Task.ID, scope); d.HCTerminalID != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "working", App: "agy"})
+		emitHerdrStatus(mgr, addr, 0, hcclient.HCStatus{State: "idle", App: "agy"})
+		if cur, _ := mgr.Get(c.Task.ID, scope); cur.Status != proto.TaskStatusRunning {
+			t.Fatalf("expected running after working->idle before cancel, got %+v", cur)
+		}
+		canceled, err := mgr.Cancel(context.Background(), c.Task.ID, scope)
+		if err != nil || canceled.Status != proto.TaskStatusCanceled {
+			t.Fatalf("Cancel after working->idle failed: sum=%+v err=%v", canceled, err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			host.mu.Lock()
+			stopped := slices.Contains(host.interrupted, addr) && slices.Contains(host.killed, addr)
+			host.mu.Unlock()
+			if stopped {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		t.Fatalf("expected interrupt+kill on cancel after idle for %s, got interrupted=%v killed=%v", addr, host.interrupted, host.killed)
+	})
 }
 
 func TestHerdrAgyCancelRestartAndExplicitCLIJSON(t *testing.T) {

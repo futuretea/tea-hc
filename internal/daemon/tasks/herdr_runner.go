@@ -42,6 +42,7 @@ type herdrTaskState struct {
 	startTurn     uint64
 	sawReported   bool
 	sawWorking    bool
+	lastState     string
 	lastStatusKey string
 	earlyByAddr   map[string][]earlyHerdrEvent
 	doneCh        chan struct{}
@@ -324,7 +325,8 @@ func (m *Manager) handleHerdrContextDone(st *herdrTaskState, reqKeep bool) {
 	addr := m.detachHerdrStateLocked(st)
 	userCanceled := m.userCanceled[st.taskID]
 	closing := m.closing
-	upsert := m.finalizeHerdrContextDoneLocked(st.taskID, userCanceled, closing)
+	timeoutMsg := herdrTimeoutError(addr, st.sawWorking, st.lastState)
+	upsert := m.finalizeHerdrContextDoneLocked(st.taskID, userCanceled, closing, timeoutMsg)
 	m.mu.Unlock()
 
 	if upsert != nil {
@@ -335,19 +337,19 @@ func (m *Manager) handleHerdrContextDone(st *herdrTaskState, reqKeep bool) {
 	}
 }
 
-func (m *Manager) finalizeHerdrContextDoneLocked(taskID string, userCanceled, closing bool) *proto.TaskSummary {
+func (m *Manager) finalizeHerdrContextDoneLocked(taskID string, userCanceled, closing bool, timeoutMsg string) *proto.TaskSummary {
 	rec := m.tasks[taskID]
 	if rec == nil || proto.IsTerminalTaskStatus(rec.Detail.Status) {
 		return nil
 	}
-	applyHerdrContextDoneLocked(&rec.Detail, userCanceled, closing)
+	applyHerdrContextDoneLocked(&rec.Detail, userCanceled, closing, timeoutMsg)
 	_ = m.saveLocked()
 	sum := rec.Detail.TaskSummary
 	m.notifyWaitersLocked(taskID)
 	return &sum
 }
 
-func applyHerdrContextDoneLocked(d *proto.TaskDetail, userCanceled, closing bool) {
+func applyHerdrContextDoneLocked(d *proto.TaskDetail, userCanceled, closing bool, timeoutMsg string) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	d.UpdatedAt = now
 	d.FinishedAt = now
@@ -362,8 +364,24 @@ func applyHerdrContextDoneLocked(d *proto.TaskDetail, userCanceled, closing bool
 		d.Error = herdrShutdownError(d.HCTerminalID)
 	default:
 		d.Status = proto.TaskStatusTimedOut
-		d.Error = "herdr task timed out before verified OSC 7501 done signal"
+		d.Error = timeoutMsg
 	}
+}
+
+func herdrTimeoutError(hcTermID string, sawWorking bool, lastState string) string {
+	var base string
+	switch {
+	case sawWorking && lastState == "idle":
+		base = "herdr task timed out after agent returned to idle without reporting structured OSC 7501 done signal"
+	case lastState == "blocked":
+		base = "herdr task timed out while blocked awaiting interaction"
+	default:
+		base = "herdr task timed out before verified OSC 7501 done signal"
+	}
+	if hcTermID != "" {
+		return fmt.Sprintf("%s; inspect Herdr terminal hc:%s", base, hcTermID)
+	}
+	return base
 }
 
 func herdrShutdownError(hcTermID string) string {
