@@ -582,3 +582,27 @@ func TestCLIAgentDXPromptHostUpsertAndAsk(t *testing.T) {
 		t.Fatalf("expected ExitUsage for --session + --cwd, got %d", c)
 	}
 }
+
+func TestVersionHelpAndTokenRoleValidationExitUsage(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "daemon.json")
+	ioCfg := cli.IO{DaemonStatePath: statePath, ProfilesPath: filepath.Join(dir, "hosts.json")}
+
+	if c, out, _ := runCLI([]string{"version", "--help"}, ioCfg); c != cli.ExitOK || !strings.Contains(out, "tea-hc version") {
+		t.Fatalf("version --help: code=%d out=%q", c, out)
+	}
+	if c, out, _ := runCLI([]string{"help", "pair"}, ioCfg); c != cli.ExitOK || !strings.Contains(out, "tea-hc pair") {
+		t.Fatalf("help pair: code=%d out=%q", c, out)
+	}
+
+	// Invalid --role must return ExitUsage (2) and MUST NOT create daemon.json.
+	if c, _, errOut := runCLI([]string{"token", "create", "--label", "bad", "--role", "superuser", "--state", statePath}, ioCfg); c != cli.ExitUsage || !strings.Contains(errOut, "invalid --role") {
+		t.Fatalf("expected ExitUsage for bad role, got code=%d err=%q", c, errOut)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("invalid token create must not create daemon.json, stat err=%v", err)
+	}
+	if c, _, _ := runCLI([]string{"token", "create", "--label", "bad-admin", "--role", "admin", "--root", "/tmp", "--state", statePath}, ioCfg); c != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for --role admin + --root, got %d", c)
+	}
+}

@@ -140,6 +140,34 @@ func cmdTokenCreate(ctx context.Context, g globalOpts, args []string, stdio IO) 
 	}, outOpts, true, stdio)
 }
 
+var validTokenRoles = map[string]bool{daemon.RoleReadOnly: true, daemon.RoleAgent: true, daemon.RoleAdmin: true}
+
+func validateTokenCreateParams(g globalOpts, fs *flag.FlagSet, label, role string, roots []string, copyClip bool, stderr io.Writer) int {
+	if hasExplicitRemoteTarget(g) && flagWasSet(fs, "state") {
+		fmt.Fprintln(stderr, "tea-hc token create: --state cannot be combined with --host, --uri, or --uri-stdin")
+		return ExitUsage
+	}
+	if label == "" {
+		fmt.Fprintln(stderr, "tea-hc token create: --label required (e.g. tea-hc token create --label chatgpt --role agent)")
+		return ExitUsage
+	}
+	if !validTokenRoles[role] {
+		fmt.Fprintf(stderr, "tea-hc token create: invalid --role %q (expected readonly, agent, or admin)\n", role)
+		return ExitUsage
+	}
+	if role == daemon.RoleAdmin && len(roots) > 0 {
+		fmt.Fprintln(stderr, "tea-hc token create: --root cannot be combined with --role admin")
+		return ExitUsage
+	}
+	if copyClip {
+		if _, err := findClipboardCommand(); err != nil {
+			fmt.Fprintf(stderr, "tea-hc token create: %v\n", err)
+			return ExitError
+		}
+	}
+	return ExitOK
+}
+
 func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCreateParams, tokenCreateOutOpts, int) {
 	fs := newSubFlagSet("token create", g, stdio.Stderr)
 	label := fs.String("label", "", "human label for token (e.g. chatgpt)")
@@ -159,31 +187,17 @@ func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCr
 		}
 		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
 	}
-	if hasExplicitRemoteTarget(*g) && flagWasSet(fs, "state") {
-		fmt.Fprintln(stdio.Stderr, "tea-hc token create: --state cannot be combined with --host, --uri, or --uri-stdin")
-		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
-	}
-	if strings.TrimSpace(*label) == "" {
-		fmt.Fprintln(stdio.Stderr, "tea-hc token create: --label required (e.g. tea-hc token create --label chatgpt --role agent)")
-		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
+	labelVal, roleVal := strings.TrimSpace(*label), strings.TrimSpace(*role)
+	if code := validateTokenCreateParams(*g, fs, labelVal, roleVal, roots, *copyClip, stdio.Stderr); code != ExitOK {
+		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, code
 	}
 	ttlSec, code := parseOptionalTTL(*ttlStr, stdio.Stderr)
 	if code != ExitOK {
 		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, code
 	}
-	if *copyClip {
-		if _, err := findClipboardCommand(); err != nil {
-			fmt.Fprintf(stdio.Stderr, "tea-hc token create: %v\n", err)
-			return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitError
-		}
-	}
 	return proto.TokenCreateParams{
-		Label:        strings.TrimSpace(*label),
-		Role:         strings.TrimSpace(*role),
-		AllowedRoots: roots,
-		AllowExec:    !*noExec,
-		AllowApprove: *allowApprove,
-		TTLSeconds:   ttlSec,
+		Label: labelVal, Role: roleVal, AllowedRoots: roots,
+		AllowExec: !*noExec, AllowApprove: *allowApprove, TTLSeconds: ttlSec,
 	}, tokenCreateOutOpts{statePath: *statePath, prompt: *prompt, copyClip: *copyClip}, ExitOK
 }
 
@@ -270,11 +284,7 @@ func formatOfflineTokenURI(st daemon.State, tok daemon.ScopedToken) string {
 	if err != nil {
 		return ""
 	}
-	uri, _ := e2e.FormatPairingURI(e2e.PairingURI{
-		RelayURL:    st.RelayURL,
-		LANURL:      st.LANURL,
-		ConnectCode: code,
-	})
+	uri, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: st.RelayURL, LANURL: st.LANURL, ConnectCode: code})
 	return uri
 }
 

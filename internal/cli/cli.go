@@ -234,6 +234,10 @@ func cmdHelp(args []string, stdio IO) int {
 }
 
 func cmdVersion(g globalOpts, args []string, stdio IO) int {
+	if hasHelpFlag(args) {
+		fmt.Fprint(stdio.Stdout, subcommandHelp["version"])
+		return ExitOK
+	}
 	fs := newSubFlagSet("version", &g, stdio.Stderr)
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil || len(pos) > 0 {

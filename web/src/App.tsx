@@ -8,7 +8,7 @@ import { ConnectionBanner, EmptyWorkspace, WorkspaceHeader } from "./components/
 import type { AppAction, SessionChatState } from "./state/reducer";
 import { useWorkbenchController } from "./state/useWorkbench";
 import { createDefaultTransport } from "./transport/mygo";
-import type { LocalHostServiceSnapshot, ModelInfo, SessionItem, TeaHcTransport } from "./transport/types";
+import type { HostStatus, LocalHostServiceSnapshot, ModelInfo, PublicHostProfile, SessionItem, TeaHcTransport } from "./transport/types";
 
 interface AppProps {
   transport?: TeaHcTransport;
@@ -28,6 +28,8 @@ function makeTempEntryId(): string {
 interface ActiveSessionPaneProps {
   transport: TeaHcTransport;
   hostId: string;
+  activeHost?: PublicHostProfile;
+  activeStatus?: HostStatus;
   hostConnected: boolean;
   session?: SessionItem;
   chat: SessionChatState;
@@ -36,6 +38,7 @@ interface ActiveSessionPaneProps {
   theme: "dark" | "light";
   dispatch: React.Dispatch<AppAction>;
   onCreateSession: (kind: "tea" | "shell") => Promise<void>;
+  onRetryHost: () => void;
   onOpenPairModal: () => void;
   onOpenHostControl?: () => void;
   onLoadMore: () => Promise<void>;
@@ -47,22 +50,17 @@ function ActiveSessionPane(props: ActiveSessionPaneProps) {
     return (
       <EmptyWorkspace
         hostConnected={hostConnected}
+        activeHost={props.activeHost}
+        activeStatus={props.activeStatus}
         onCreateSession={props.onCreateSession}
+        onRetryHost={props.onRetryHost}
         onOpenPairModal={props.onOpenPairModal}
         onOpenHostControl={props.onOpenHostControl}
       />
     );
   }
   if (viewMode !== "chat" || !session.teaBound) {
-    return (
-      <TerminalView
-        transport={transport}
-        hostId={hostId}
-        sessionId={session.id}
-        hostConnected={hostConnected}
-        theme={theme}
-      />
-    );
+    return <TerminalView transport={transport} hostId={hostId} sessionId={session.id} hostConnected={hostConnected} theme={theme} />;
   }
   return (
     <ChatView
@@ -76,23 +74,15 @@ function ActiveSessionPane(props: ActiveSessionPaneProps) {
         const entryId = makeTempEntryId();
         dispatch({ type: "append_local_user", hostId, sessionId: session.id, text, entryId });
         try {
-          await transport.request(hostId, "session.prompt", {
-            sessionId: session.id,
-            text,
-            ...(deliverAs ? { deliverAs } : {}),
-          });
+          await transport.request(hostId, "session.prompt", { sessionId: session.id, text, ...(deliverAs ? { deliverAs } : {}) });
         } catch (err) {
           dispatch({ type: "remove_local_user", hostId, sessionId: session.id, entryId });
           throw err;
         }
       }}
       onAbort={() => transport.request(hostId, "session.abort", { sessionId: session.id }).then(() => undefined)}
-      onSelectModel={(provider, modelId) =>
-        transport.request(hostId, "session.set_model", { sessionId: session.id, provider, modelId }).then(() => undefined)
-      }
-      onSelectThinking={(level) =>
-        transport.request(hostId, "session.set_thinking", { sessionId: session.id, level }).then(() => undefined)
-      }
+      onSelectModel={(provider, modelId) => transport.request(hostId, "session.set_model", { sessionId: session.id, provider, modelId }).then(() => undefined)}
+      onSelectThinking={(level) => transport.request(hostId, "session.set_thinking", { sessionId: session.id, level }).then(() => undefined)}
       onRespondInteraction={async (requestId, response) => {
         await transport.request(hostId, "interaction.respond", { sessionId: session.id, requestId, response });
       }}
@@ -129,6 +119,8 @@ function WorkbenchMainPanel({
       <ActiveSessionPane
         transport={transport}
         hostId={wb.activeHostId}
+        activeHost={wb.activeHost}
+        activeStatus={wb.activeStatus}
         hostConnected={wb.hostConnected}
         session={wb.activeSession}
         chat={wb.activeChat}
@@ -137,6 +129,7 @@ function WorkbenchMainPanel({
         theme={theme}
         dispatch={wb.dispatch}
         onCreateSession={(kind) => wb.createSession(kind)}
+        onRetryHost={wb.retryActiveHost}
         onOpenPairModal={onOpenPairModal}
         onOpenHostControl={onOpenHostControl}
         onLoadMore={wb.loadMore}

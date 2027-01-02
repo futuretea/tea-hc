@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { HostStatus, LocalHostServiceSnapshot, PendingApprovalItem, PublicHostProfile, SessionItem } from "../transport/types";
 import { IconAlert, IconClose, IconPlus, IconTea, IconTerminal } from "./Icons";
 import { LocalHostStatusStrip, NewSessionDrawer, SidebarFooter, SidebarHostSection, SidebarToolbar } from "./SidebarControls";
@@ -326,12 +326,22 @@ function useSessionCreator(
   return { creating, setCreating, kind, setKind, cwd, setCwd, busy, error, open, submit };
 }
 
+function useEscapeCloseMobile(open: boolean, onClose: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+}
+
 export function InboxSidebar(props: InboxSidebarProps) {
   const [query, setQuery] = useState("");
   const creator = useSessionCreator(props.defaultCwd, props.hostConnected, props.onCreateSession, props.onCloseMobile);
   const filtered = useMemo(() => filterSessionsByQuery(props.sessions, query), [props.sessions, query]);
   const teaSessions = useMemo(() => filtered.filter((s) => s.teaBound), [filtered]);
   const terminalSessions = useMemo(() => filtered.filter((s) => !s.teaBound), [filtered]);
+  useEscapeCloseMobile(props.open, props.onCloseMobile);
 
   return (
     <>

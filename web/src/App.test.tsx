@@ -514,4 +514,40 @@ describe("Local Host Control (Local Daemon strip & 3-tab HostControlModal)", () 
       expect(reqSpy).toHaveBeenCalledWith("host-b", "session.kill", { sessionId: "hc:b1" });
     });
   });
+
+  it("tailors offline EmptyWorkspace CTA to remote vs local hosts and aligns token role checkboxes with backend policy", async () => {
+    const demo = createDemoTransport();
+    render(<App transport={demo} />);
+
+    // Switching to offline remote host must NOT offer Configure This Machine.
+    const select = await screen.findByLabelText("Select host");
+    fireEvent.change(select, { target: { value: "remote-offline" } });
+    expect(await screen.findByRole("heading", { name: "Lab Linux Box is offline" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Configure This Machine" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry Connection" })).toBeInTheDocument();
+
+    // Token role checkboxes accurately reflect backend readonly/admin policy.
+    fireEvent.click(screen.getByTestId("manage-host-btn"));
+    const modal = await screen.findByTestId("host-control-modal");
+    await within(modal).findByTestId("host-service-summary");
+    fireEvent.click(within(modal).getByRole("tab", { name: "Access & Pairing" }));
+
+    const roleSelect = within(modal).getByLabelText("Role");
+    const execBox = within(modal).getByLabelText("Allow exec") as HTMLInputElement;
+    const approveBox = within(modal).getByLabelText("Allow approvals") as HTMLInputElement;
+    const rootsInput = within(modal).getByLabelText(/Allowed Root Directories/i) as HTMLInputElement;
+
+    fireEvent.change(roleSelect, { target: { value: "readonly" } });
+    expect(execBox.checked).toBe(false);
+    expect(execBox.disabled).toBe(true);
+    expect(approveBox.checked).toBe(false);
+    expect(approveBox.disabled).toBe(true);
+
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    expect(execBox.checked).toBe(true);
+    expect(execBox.disabled).toBe(true);
+    expect(approveBox.checked).toBe(true);
+    expect(approveBox.disabled).toBe(true);
+    expect(rootsInput.disabled).toBe(true);
+  });
 });

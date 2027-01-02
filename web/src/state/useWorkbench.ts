@@ -268,6 +268,7 @@ function deriveActiveView(
   const { activeSession, effectiveSessionId, effectiveViewMode } = resolveSessionView(sessions, activeSessionId, viewMode);
   const key = activeHostId && effectiveSessionId ? chatKey(activeHostId, effectiveSessionId) : "";
   return {
+    activeHost: host,
     activeHostName: host ? host.name : "",
     activeStatus,
     localStatusState: state.statusByHost["local"]?.state ?? "",
@@ -333,5 +334,9 @@ export function useWorkbenchController(transport: TeaHcTransport) {
     setViewMode("chat");
   };
 
-  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, jumpToSession, refreshHosts, ...hostActions, ...sessionActions };
+  const retryActiveHost = () => {
+    if (activeHostId) void loadHostData(activeHostId);
+  };
+
+  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, jumpToSession, retryActiveHost, refreshHosts, ...hostActions, ...sessionActions };
 }

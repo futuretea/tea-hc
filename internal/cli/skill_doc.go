@@ -68,6 +68,8 @@ var subcommandHelp = map[string]string{
 	"info":      "Usage: tea-hc info [--host <id>] [--json]\n",
 	"daemon":    "Usage:\n  tea-hc daemon [flags]                       Run host daemon in foreground\n  tea-hc daemon install [--relay <wss://...>] [--relay-token-stdin] [--prevent-sleep] [--no-desktop-notify]\n  tea-hc daemon status [--json]\n  tea-hc daemon start|stop|restart [--json]\n  tea-hc daemon logs [-n 50] [-f]\n  tea-hc daemon uninstall [--purge-env] --yes\n",
 	"audit":     "Usage: tea-hc audit [-n 25] [-f] [--errors] [--token <id>] [--file <path>] [--host <id>] [--json]\n",
+	"pair":      "Usage: tea-hc pair [--relay <wss://...>] [--lan <ws://...>] [--rotate] [--state <path>]\n",
+	"version":   "Usage: tea-hc version [--json]\n",
 	"doctor":    "Usage: tea-hc doctor [--host <id> | --uri-stdin | env TEA_HC_PAIR_URI] [--relay <wss://...>] [--state <path>] [--hc-sock <path>] [--json]\n",
 	"token":     "Usage:\n  tea-hc token create --label <name> [--role readonly|agent|admin] [--root <dir>]... [--no-exec] [--allow-approve] [--ttl <dur>] [--prompt] [--copy] [--json]\n  tea-hc token ls [--json]\n  tea-hc token revoke <tokenId> --yes [--json]\n",
 	"cp":        "Usage: tea-hc cp (<local> :<remote> | :<remote> <local>) [--overwrite] [--json]\n",

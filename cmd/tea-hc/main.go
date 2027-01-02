@@ -55,6 +55,31 @@ func envBool(key string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+func hasFlagHelp(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" || a == "-help" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCLIFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer) (bool, int) {
+	if hasFlagHelp(args) {
+		fs.SetOutput(stdout)
+		fs.Usage()
+		return true, cli.ExitOK
+	}
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return true, cli.ExitUsage
+	}
+	return false, cli.ExitOK
+}
+
 func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, bool, error) {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	statePath := fs.String("state", daemon.DefaultStatePath(), "daemon.json state file path")
@@ -151,7 +176,7 @@ func printDaemonHelp(out io.Writer) int {
 
 func runDaemonCLI(args []string) int {
 	if len(args) > 0 {
-		if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		if args[0] == "help" || (!isDaemonServiceSubcommand(args[0]) && hasFlagHelp(args)) {
 			return printDaemonHelp(os.Stdout)
 		}
 		if isDaemonServiceSubcommand(args[0]) {
@@ -162,7 +187,7 @@ func runDaemonCLI(args []string) int {
 	opts, preventSleep, err := parseDaemonOptions(args, logger)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tea-hc daemon: %v\n", err)
-		return 1
+		return cli.ExitUsage
 	}
 
 	d, err := daemon.New(opts)
@@ -231,13 +256,12 @@ func loadExistingStateReadOnly(statePath string) (daemon.State, error) {
 
 func runPairCLI(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	statePath := fs.String("state", daemon.DefaultStatePath(), "daemon.json state file path")
 	relayURL := fs.String("relay", "", "override relay wss:// URL in output URI")
 	lanURL := fs.String("lan", "", "override LAN ws:// URL in output URI")
 	rotate := fs.Bool("rotate", false, "generate a new connectCode (invalidates existing paired clients)")
-	if err := fs.Parse(args); err != nil {
-		return 1
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 
 	existing, err := loadExistingStateReadOnly(*statePath)

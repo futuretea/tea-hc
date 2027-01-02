@@ -13,9 +13,8 @@ function PairHostHeader({ onClose }: { onClose: () => void }) {
       <div>
         <h2 className="modal-title">Pair Remote Host</h2>
         <p className="field-helper">
-          Copy the pairing URI from <strong>Local Daemon → Manage → Access &amp; Pairing</strong> (or run{" "}
-          <code className="inline-code mono">tea-hc pair</code> on the host). The pairing secret stays in local Go
-          storage.
+          On the remote machine, copy the pairing URI from <strong>Local Daemon → Manage → Access &amp; Pairing</strong>{" "}
+          (or run <code className="inline-code mono">tea-hc pair</code>). The pairing secret stays in local Go storage.
         </p>
       </div>
       <button type="button" className="icon-btn" aria-label="Close pairing dialog" onClick={onClose}>

@@ -53,6 +53,12 @@ function TokenPrimaryInputs({
   );
 }
 
+function resolveTokenRoleCaps(role: "readonly" | "agent" | "admin", allowExec: boolean, allowApprove: boolean) {
+  if (role === "readonly") return { exec: false, approve: false, editable: false, rootsDisabled: false };
+  if (role === "admin") return { exec: true, approve: true, editable: false, rootsDisabled: true };
+  return { exec: allowExec, approve: allowApprove, editable: true, rootsDisabled: false };
+}
+
 function TokenCreateForm({
   busy,
   hasRelay,
@@ -68,11 +74,12 @@ function TokenCreateForm({
   const [ttlSeconds, setTtlSeconds] = useState(604800);
   const [allowExec, setAllowExec] = useState(true);
   const [allowApprove, setAllowApprove] = useState(false);
+  const caps = resolveTokenRoleCaps(role, allowExec, allowApprove);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const allowedRoots = rootsRaw.split(",").map((s) => s.trim()).filter(Boolean);
-    void onCreate({ label: label.trim() || "agent", role, allowedRoots, allowExec, allowApprove, ttlSeconds });
+    const allowedRoots = caps.rootsDisabled ? [] : rootsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    void onCreate({ label: label.trim() || "agent", role, allowedRoots, allowExec: caps.exec, allowApprove: caps.approve, ttlSeconds });
   };
 
   return (
@@ -80,16 +87,23 @@ function TokenCreateForm({
       <TokenPrimaryInputs label={label} role={role} ttlSeconds={ttlSeconds} onLabel={setLabel} onRole={setRole} onTTL={setTtlSeconds} />
       <div className="form-field">
         <label className="field-label" htmlFor="tok-roots">Allowed Root Directories (Optional, comma-separated)</label>
-        <input id="tok-roots" className="text-input mono" value={rootsRaw} onChange={(e) => setRootsRaw(e.target.value)} placeholder="/Users/me/dev/project" />
+        <input
+          id="tok-roots"
+          className="text-input mono"
+          value={caps.rootsDisabled ? "" : rootsRaw}
+          disabled={caps.rootsDisabled}
+          onChange={(e) => setRootsRaw(e.target.value)}
+          placeholder={caps.rootsDisabled ? "Not applicable — admin tokens have full host access" : "/Users/me/dev/project"}
+        />
       </div>
       <div className="token-form-footer">
         <div className="token-perms-row">
           <label className="checkbox-inline">
-            <input type="checkbox" checked={allowExec} disabled={role === "readonly"} onChange={(e) => setAllowExec(e.target.checked)} />
+            <input type="checkbox" checked={caps.exec} disabled={!caps.editable} onChange={(e) => setAllowExec(e.target.checked)} />
             <span>Allow exec</span>
           </label>
           <label className="checkbox-inline">
-            <input type="checkbox" checked={allowApprove} disabled={role === "readonly"} onChange={(e) => setAllowApprove(e.target.checked)} />
+            <input type="checkbox" checked={caps.approve} disabled={!caps.editable} onChange={(e) => setAllowApprove(e.target.checked)} />
             <span>Allow approvals</span>
           </label>
         </div>

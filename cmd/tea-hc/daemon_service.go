@@ -62,10 +62,9 @@ type daemonInstallFlags struct {
 	setFlags        map[string]bool
 }
 
-func parseDaemonInstallFlags(args []string, stderr io.Writer) (daemonInstallFlags, int) {
+func parseDaemonInstallFlags(args []string, stdout, stderr io.Writer) (daemonInstallFlags, bool, int) {
 	var f daemonInstallFlags
 	fs := flag.NewFlagSet("daemon install", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVar(&f.envPath, "env", "", "path to 0600 daemon.env (default ~/.config/tea-hc/daemon.env)")
 	fs.StringVar(&f.statePath, "state", "", "path to daemon.json state file")
 	fs.StringVar(&f.binPath, "bin", "", "override tea-hc binary path for service unit")
@@ -76,12 +75,12 @@ func parseDaemonInstallFlags(args []string, stderr io.Writer) (daemonInstallFlag
 	fs.BoolVar(&f.preventSleep, "prevent-sleep", false, "prevent macOS idle sleep while daemon runs (caffeinate -i)")
 	fs.BoolVar(&f.noDesktopNotify, "no-desktop-notify", false, "disable native macOS approval notifications")
 	fs.BoolVar(&f.jsonOut, "json", false, "emit JSON output")
-	if err := fs.Parse(args); err != nil {
-		return f, cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return f, true, code
 	}
 	f.setFlags = make(map[string]bool)
 	fs.Visit(func(fl *flag.Flag) { f.setFlags[fl.Name] = true })
-	return f, cli.ExitOK
+	return f, false, cli.ExitOK
 }
 
 func hasInstallConfigFlags(set map[string]bool) bool {
@@ -194,8 +193,8 @@ func promptInstallWizard(envPath string, upd *hostsvc.EnvUpdate, out io.Writer) 
 }
 
 func runDaemonInstall(args []string, stdout, stderr io.Writer) int {
-	f, code := parseDaemonInstallFlags(args, stderr)
-	if code != cli.ExitOK {
+	f, done, code := parseDaemonInstallFlags(args, stdout, stderr)
+	if done {
 		return code
 	}
 	upd, err := buildInstallEnvUpdate(f, stderr)
@@ -238,12 +237,11 @@ func runDaemonInstall(args []string, stdout, stderr io.Writer) int {
 
 func runDaemonStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daemon status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	envPath := fs.String("env", "", "path to daemon.env")
 	statePath := fs.String("state", "", "path to daemon.json")
 	jsonOut := fs.Bool("json", false, "emit JSON output")
-	if err := fs.Parse(args); err != nil {
-		return cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	st, err := hostsvc.Status(*envPath, *statePath)
 	if err != nil {
@@ -333,12 +331,11 @@ func queryLocalHostInfo(ctx context.Context, statePath string) *proto.HostInfo {
 
 func runDaemonLifecycle(action string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daemon "+action, flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	envPath := fs.String("env", "", "path to daemon.env")
 	statePath := fs.String("state", "", "path to daemon.json")
 	jsonOut := fs.Bool("json", false, "emit JSON output")
-	if err := fs.Parse(args); err != nil {
-		return cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	var (
 		st  hostsvc.ServiceStatus
@@ -365,12 +362,11 @@ func runDaemonLifecycle(action string, args []string, stdout, stderr io.Writer) 
 
 func runDaemonLogs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daemon logs", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	lines := fs.Int("n", 50, "number of log lines to display")
 	follow := fs.Bool("f", false, "follow daemon log output")
 	statePath := fs.String("state", "", "path to daemon.json")
-	if err := fs.Parse(args); err != nil {
-		return cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	text, err := hostsvc.ReadLogs(*statePath, *lines)
 	if err != nil {
@@ -400,14 +396,13 @@ func followDaemonLogs(statePath string, stdout, stderr io.Writer) int {
 
 func runDaemonUninstall(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daemon uninstall", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	purgeEnv := fs.Bool("purge-env", false, "also remove 0600 daemon.env")
 	yes := fs.Bool("yes", false, "confirm uninstalling background daemon service")
 	envPath := fs.String("env", "", "path to daemon.env")
 	statePath := fs.String("state", "", "path to daemon.json")
 	jsonOut := fs.Bool("json", false, "emit JSON output")
-	if err := fs.Parse(args); err != nil {
-		return cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if !*yes {
 		fmt.Fprintln(stderr, "tea-hc daemon uninstall: refusing without --yes")

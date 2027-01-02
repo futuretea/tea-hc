@@ -34,8 +34,8 @@ type auditCLIFlags struct {
 }
 
 func runAuditCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	f, code := parseAuditCLIFlags(args, stderr)
-	if code != cli.ExitOK {
+	f, done, code := parseAuditCLIFlags(args, stdout, stderr)
+	if done {
 		return code
 	}
 	if f.host != "" || f.uri != "" || f.uriStdin {
@@ -69,10 +69,9 @@ func runAuditCLI(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	return cli.ExitOK
 }
 
-func parseAuditCLIFlags(args []string, stderr io.Writer) (auditCLIFlags, int) {
+func parseAuditCLIFlags(args []string, stdout, stderr io.Writer) (auditCLIFlags, bool, int) {
 	var f auditCLIFlags
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.IntVar(&f.limit, "n", 25, "number of recent audit entries to display")
 	fs.BoolVar(&f.follow, "f", false, "follow new audit entries live")
 	fs.BoolVar(&f.follow, "follow", false, "follow new audit entries live")
@@ -84,10 +83,10 @@ func parseAuditCLIFlags(args []string, stderr io.Writer) (auditCLIFlags, int) {
 	fs.StringVar(&f.uri, "uri", "", "ephemeral admin pairing URI")
 	fs.BoolVar(&f.uriStdin, "uri-stdin", false, "read ephemeral admin pairing URI from stdin")
 	fs.BoolVar(&f.jsonOut, "json", false, "emit JSON output")
-	if err := fs.Parse(args); err != nil {
-		return f, cli.ExitUsage
+	if done, code := parseCLIFlags(fs, args, stdout, stderr); done {
+		return f, true, code
 	}
-	return f, cli.ExitOK
+	return f, false, cli.ExitOK
 }
 
 func runRemoteAudit(ctx context.Context, f auditCLIFlags, stdout, stderr io.Writer) int {

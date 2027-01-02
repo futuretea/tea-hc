@@ -166,4 +166,25 @@ func TestRunAuditCLIAndDaemonSubcommands(t *testing.T) {
 			t.Fatalf("expected %q in daemon help:\n%s", sub, helpBuf.String())
 		}
 	}
+
+	// Verify --help returns ExitOK (0) on stdout across daemon subcommands, audit, and pair,
+	// while invalid flags return ExitUsage (2).
+	for _, tc := range []struct {
+		name string
+		run  func(stdout, stderr io.Writer) int
+	}{
+		{"pair --help", func(o, e io.Writer) int { return runPairCLI([]string{"--help"}, o, e) }},
+		{"audit --help", func(o, e io.Writer) int { return runAuditCLI(context.Background(), []string{"--help"}, o, e) }},
+		{"daemon install --help", func(o, e io.Writer) int { return runDaemonSubcommand("install", []string{"--help"}, o, e) }},
+		{"daemon status --help", func(o, e io.Writer) int { return runDaemonSubcommand("status", []string{"--help"}, o, e) }},
+	} {
+		var o, e bytes.Buffer
+		if code := tc.run(&o, &e); code != cli.ExitOK || o.Len() == 0 {
+			t.Fatalf("%s: expected exit=0 and stdout usage, got code=%d out=%q err=%q", tc.name, code, o.String(), e.String())
+		}
+	}
+	var oBad, eBad bytes.Buffer
+	if code := runPairCLI([]string{"--unknown-flag"}, &oBad, &eBad); code != cli.ExitUsage {
+		t.Fatalf("pair --unknown-flag: expected ExitUsage (2), got %d", code)
+	}
 }

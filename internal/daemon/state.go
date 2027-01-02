@@ -350,20 +350,20 @@ func newScopedTokenRecord(label, role string, roots []string, p proto.TokenCreat
 	return tok, nil
 }
 
-// AddScopedTokenToState prunes expired tokens, validates quota/params, and persists a new ScopedToken to daemon.json.
+// AddScopedTokenToState validates params first, prunes expired tokens, checks quota, and persists a new ScopedToken.
 func AddScopedTokenToState(path string, p proto.TokenCreateParams) (ScopedToken, State, error) {
+	now := time.Now()
+	tok, err := BuildScopedToken(p, now)
+	if err != nil {
+		return ScopedToken{}, State{}, err
+	}
 	st, err := LoadOrCreateState(path)
 	if err != nil {
 		return ScopedToken{}, State{}, err
 	}
-	now := time.Now()
 	active, _ := PruneExpiredTokens(st.Tokens, now)
 	if len(active) >= MaxScopedTokens {
 		return ScopedToken{}, State{}, errors.New("maximum scoped tokens reached (revoke unused tokens first)")
-	}
-	tok, err := BuildScopedToken(p, now)
-	if err != nil {
-		return ScopedToken{}, State{}, err
 	}
 	st.Tokens = append(active, tok)
 	if err := SaveState(path, st); err != nil {
