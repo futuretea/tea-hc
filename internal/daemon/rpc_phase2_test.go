@@ -479,12 +479,13 @@ func TestDaemonOnlineTokenExpiryQuotaAndResourceReclamation(t *testing.T) {
 		if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
 			Label:      "short-" + string(rune('a'+i)),
 			Role:       daemon.RoleAgent,
-			TTLSeconds: 1,
+			TTLSeconds: 3,
 		}); err != nil {
 			t.Fatalf("token.create[%d]: %v", i, err)
 		}
 	}
 	// While all 8 are unexpired, the 9th must fail with limit_exceeded.
+	// Use a TTL with margin for second-granularity expiry and concurrent race-test load.
 	_, err = adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
 		Label: "blocked-9th",
 		Role:  daemon.RoleAgent,
@@ -495,7 +496,7 @@ func TestDaemonOnlineTokenExpiryQuotaAndResourceReclamation(t *testing.T) {
 	}
 
 	// Wait for all 8 scoped tokens to expire naturally and verify relay rooms drop back to 1 (primary only).
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if relayTracker.activeRooms() == 1 && len(d.StateSnapshot().Tokens) == 0 {
 			break
