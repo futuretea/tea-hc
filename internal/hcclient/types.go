@@ -20,6 +20,7 @@ type Terminal struct {
 	Status     json.RawMessage   `json:"status,omitempty"`
 	State      string            `json:"state,omitempty"`
 	ExitCode   *int              `json:"exit_code,omitempty"`
+	Signal     *int              `json:"signal,omitempty"`
 	CreatedMs  uint64            `json:"created_ms,omitempty"`
 	FinishedMs *uint64           `json:"finished_ms,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
@@ -166,9 +167,149 @@ type ExecResult struct {
 type EventNotification struct {
 	Kind      string          `json:"kind"`
 	Seq       uint64          `json:"seq"`
+	Address   string          `json:"address,omitempty"`
 	Terminal  *Terminal       `json:"terminal,omitempty"`
 	Terminals []Terminal      `json:"terminals,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
 	Raw       json.RawMessage `json:"-"`
+}
+
+// ApplyEventDelta mutates t in-place from a herdr-core 0.1.23 fact-change event payload.
+func (t *Terminal) ApplyEventDelta(kind string, data json.RawMessage) bool {
+	switch kind {
+	case "finished":
+		return t.applyFinishedDelta(data)
+	case "title":
+		return t.applyTitleDelta(data)
+	case "foreground":
+		return t.applyForegroundDelta(data)
+	case "size":
+		return t.applySizeDelta(data)
+	case "status":
+		return t.applyStatusDelta(data)
+	case "labels":
+		return t.applyLabelsDelta(data)
+	default:
+		return false
+	}
+}
+
+func (t *Terminal) applyFinishedDelta(data json.RawMessage) bool {
+	var p struct {
+		ExitCode   *int    `json:"exit_code"`
+		Signal     *int    `json:"signal"`
+		FinishedMs *uint64 `json:"finished_ms"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return false
+	}
+	t.State = "finished"
+	t.ExitCode = p.ExitCode
+	t.Signal = p.Signal
+	t.FinishedMs = p.FinishedMs
+	return true
+}
+
+func (t *Terminal) applyTitleDelta(data json.RawMessage) bool {
+	var p struct {
+		Title string `json:"title"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return false
+	}
+	t.Title = p.Title
+	return true
+}
+
+func (t *Terminal) applyForegroundDelta(data json.RawMessage) bool {
+	var p struct {
+		Cwd string `json:"cwd"`
+	}
+	if json.Unmarshal(data, &p) != nil || len(bytes.TrimSpace([]byte(p.Cwd))) == 0 {
+		return false
+	}
+	t.Cwd = p.Cwd
+	return true
+}
+
+func (t *Terminal) applySizeDelta(data json.RawMessage) bool {
+	var p struct {
+		Cols uint16 `json:"cols"`
+		Rows uint16 `json:"rows"`
+	}
+	if json.Unmarshal(data, &p) != nil || p.Cols == 0 || p.Rows == 0 {
+		return false
+	}
+	t.Cols = p.Cols
+	t.Rows = p.Rows
+	return true
+}
+
+func (t *Terminal) applyStatusDelta(data json.RawMessage) bool {
+	var p struct {
+		Status json.RawMessage `json:"status"`
+	}
+	if json.Unmarshal(data, &p) == nil && len(p.Status) > 0 {
+		t.Status = p.Status
+		return true
+	}
+	if len(data) > 0 {
+		t.Status = append([]byte(nil), data...)
+		return true
+	}
+	return false
+}
+
+func (t *Terminal) applyLabelsDelta(data json.RawMessage) bool {
+	var p struct {
+		Labels map[string]string `json:"labels"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return false
+	}
+	t.Labels = p.Labels
+	return true
+}
+
+func decodeEventTerminal(kind string, rawTerm, rawData json.RawMessage) (string, *Terminal) {
+	trimmed := bytes.TrimSpace(rawTerm)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	if trimmed[0] == '"' {
+		var addr string
+		if json.Unmarshal(trimmed, &addr) != nil {
+			return "", nil
+		}
+		if kind == "created" || kind == "restarted" {
+			return addr, decodeTerminalObject(rawData, addr)
+		}
+		return addr, nil
+	}
+	if trimmed[0] == '{' {
+		if term := decodeTerminalObject(trimmed, ""); term != nil {
+			return term.Address, term
+		}
+	}
+	return "", nil
+}
+
+func decodeTerminalObject(raw json.RawMessage, fallbackAddr string) *Terminal {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var t Terminal
+	if json.Unmarshal(trimmed, &t) != nil {
+		return nil
+	}
+	if t.Address == "" {
+		t.Address = fallbackAddr
+	}
+	if t.Address == "" {
+		return nil
+	}
+	return &t
 }
 
 type rpcRequest struct {

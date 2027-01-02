@@ -395,9 +395,11 @@ func parseMissedNotification(params json.RawMessage, minSeq *uint64) (EventNotif
 
 func parseEventNotification(params json.RawMessage, minSeq *uint64) (EventNotification, bool) {
 	var p struct {
-		Kind     string    `json:"kind"`
-		Seq      uint64    `json:"seq"`
-		Terminal *Terminal `json:"terminal,omitempty"`
+		Type     string          `json:"type"`
+		Kind     string          `json:"kind"`
+		Seq      uint64          `json:"seq"`
+		Terminal json.RawMessage `json:"terminal,omitempty"`
+		Data     json.RawMessage `json:"data,omitempty"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return EventNotification{}, false
@@ -408,10 +410,17 @@ func parseEventNotification(params json.RawMessage, minSeq *uint64) (EventNotifi
 	if p.Seq > *minSeq {
 		*minSeq = p.Seq
 	}
+	kind := p.Type
+	if kind == "" {
+		kind = p.Kind
+	}
+	addr, term := decodeEventTerminal(kind, p.Terminal, p.Data)
 	return EventNotification{
-		Kind:     p.Kind,
+		Kind:     kind,
 		Seq:      p.Seq,
-		Terminal: p.Terminal,
+		Address:  addr,
+		Terminal: term,
+		Data:     append([]byte(nil), p.Data...),
 		Raw:      append([]byte(nil), params...),
 	}, true
 }

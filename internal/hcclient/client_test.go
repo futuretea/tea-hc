@@ -265,3 +265,73 @@ func TestAttachSendsCreditBeyond256KBAndForwardsResizeAndClose(t *testing.T) {
 	_ = io.EOF
 	_ = json.RawMessage{}
 }
+
+func TestSubscribeParsesRealHerdrCoreEventWireFormat(t *testing.T) {
+	dir := shortTempDir(t)
+	sock := filepath.Join(dir, "hc-real-wire.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		_, _ = br.ReadBytes('\n')
+		_, _ = conn.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":{"framed":true}}` + "\n"))
+		_, _ = hcclient.ReadFrame(br)
+		reply := `{"jsonrpc":"2.0","id":1,"result":{"channel":2,"seq":100,"terminals":[]}}`
+		_, _ = conn.Write(hcclient.EncodeFrame(0, hcclient.FrameData, []byte(reply)))
+
+		events := []string{
+			`{"jsonrpc":"2.0","method":"event","params":{"type":"created","terminal":"t12","seq":101,"data":{"address":"t12","title":"zsh","cwd":"/Users/tea","cols":100,"rows":39,"state":"live"}}}`,
+			`{"jsonrpc":"2.0","method":"event","params":{"type":"title","terminal":"t12","seq":102,"data":{"title":"herdr-desktop"}}}`,
+			`{"jsonrpc":"2.0","method":"event","params":{"type":"foreground","terminal":"t12","seq":103,"data":{"cwd":"/Users/tea/dev"}}}`,
+			`{"jsonrpc":"2.0","method":"event","params":{"type":"finished","terminal":"t12","seq":104,"data":{"exit_code":0,"finished_ms":1798876742188,"signal":null}}}`,
+			`{"jsonrpc":"2.0","method":"event","params":{"type":"removed","terminal":"t12","seq":105,"data":{}}}`,
+		}
+		for _, line := range events {
+			_, _ = conn.Write(hcclient.EncodeFrame(2, hcclient.FrameData, []byte(line+"\n")))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, ch, closeFn, err := hcclient.New(sock).Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer closeFn()
+
+	var got []hcclient.EventNotification
+	for len(got) < 5 {
+		select {
+		case ev := <-ch:
+			got = append(got, ev)
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for real-format events; got %d: %+v", len(got), got)
+		}
+	}
+	if got[0].Kind != "created" || got[0].Address != "t12" || got[0].Terminal == nil || got[0].Terminal.Cwd != "/Users/tea" {
+		t.Fatalf("unexpected created event: %+v", got[0])
+	}
+	term := *got[0].Terminal
+	if !term.ApplyEventDelta(got[1].Kind, got[1].Data) || term.Title != "herdr-desktop" {
+		t.Fatalf("title delta failed: %+v", term)
+	}
+	if !term.ApplyEventDelta(got[2].Kind, got[2].Data) || term.Cwd != "/Users/tea/dev" {
+		t.Fatalf("foreground delta failed: %+v", term)
+	}
+	if !term.ApplyEventDelta(got[3].Kind, got[3].Data) || term.State != "finished" || term.ExitCode == nil || *term.ExitCode != 0 {
+		t.Fatalf("finished delta failed: %+v", term)
+	}
+	if got[4].Kind != "removed" || got[4].Address != "t12" {
+		t.Fatalf("unexpected removed event: %+v", got[4])
+	}
+}

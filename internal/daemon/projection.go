@@ -217,7 +217,7 @@ func applyTerminalFields(item *proto.SessionItem, term hcclient.Terminal) {
 	item.Cwd = term.Cwd
 	item.Cols = term.Cols
 	item.Rows = term.Rows
-	if term.ExitCode != nil || term.FinishedMs != nil {
+	if term.State == "finished" || term.ExitCode != nil || term.Signal != nil || term.FinishedMs != nil {
 		item.Status = "exited"
 	} else if st := term.StatusText(); st != "" {
 		item.Status = st
@@ -336,38 +336,76 @@ func (d *Daemon) replaceTerminals(terms []hcclient.Terminal) {
 	d.pruneSessionOwners(terms)
 }
 
+func resolveEventAddress(ev hcclient.EventNotification) string {
+	if strings.TrimSpace(ev.Address) != "" {
+		return strings.TrimSpace(ev.Address)
+	}
+	if ev.Terminal != nil {
+		return strings.TrimSpace(ev.Terminal.Address)
+	}
+	return ""
+}
+
 func (d *Daemon) applyHCEvent(ev hcclient.EventNotification) {
 	switch ev.Kind {
 	case "missed":
 		d.replaceTerminals(ev.Terminals)
 		d.broadcastSessionsSnapshot()
-	case "removed":
-		if ev.Terminal == nil {
-			return
-		}
-		addr := ev.Terminal.Address
-		d.projMu.Lock()
-		prev := d.terminals[addr]
-		delete(d.terminals, addr)
-		d.projMu.Unlock()
-		key := "hc:" + addr
-		d.clearSessionOwner(key)
-		removedCwd := prev.Cwd
-		if strings.TrimSpace(removedCwd) == "" {
-			removedCwd = ev.Terminal.Cwd
-		}
-		if _, hasTea := d.bridge.Get(key); !hasTea {
-			d.broadcastScopedEvent("session.removed", removedCwd, map[string]any{"sessionId": key})
-		} else {
-			d.broadcastUpsert(key)
-		}
+	case "removed", "lost":
+		d.applyHCTerminalRemoved(ev)
+	case "doc":
+		return
 	default:
-		if ev.Terminal == nil {
-			return
-		}
+		d.applyHCTerminalUpdate(ev)
+	}
+}
+
+func (d *Daemon) applyHCTerminalRemoved(ev hcclient.EventNotification) {
+	addr := resolveEventAddress(ev)
+	if addr == "" {
+		return
+	}
+	d.projMu.Lock()
+	prev := d.terminals[addr]
+	delete(d.terminals, addr)
+	d.projMu.Unlock()
+	key := "hc:" + addr
+	d.clearSessionOwner(key)
+	removedCwd := prev.Cwd
+	if strings.TrimSpace(removedCwd) == "" && ev.Terminal != nil {
+		removedCwd = ev.Terminal.Cwd
+	}
+	if _, hasTea := d.bridge.Get(key); !hasTea {
+		d.broadcastScopedEvent("session.removed", removedCwd, map[string]any{"sessionId": key})
+		return
+	}
+	d.broadcastUpsert(key)
+}
+
+func (d *Daemon) applyHCTerminalUpdate(ev hcclient.EventNotification) {
+	if ev.Terminal != nil && ev.Terminal.Address != "" {
 		d.projMu.Lock()
 		d.terminals[ev.Terminal.Address] = *ev.Terminal
 		d.projMu.Unlock()
 		d.broadcastUpsert("hc:" + ev.Terminal.Address)
+		return
+	}
+	addr := resolveEventAddress(ev)
+	if addr == "" {
+		return
+	}
+	d.projMu.Lock()
+	cur, ok := d.terminals[addr]
+	if !ok {
+		d.projMu.Unlock()
+		return
+	}
+	changed := cur.ApplyEventDelta(ev.Kind, ev.Data)
+	if changed {
+		d.terminals[addr] = cur
+	}
+	d.projMu.Unlock()
+	if changed {
+		d.broadcastUpsert("hc:" + addr)
 	}
 }
