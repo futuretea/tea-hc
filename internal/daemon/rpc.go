@@ -108,6 +108,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 		"token.create":         d.rpcTokenCreate,
 		"token.list":           d.rpcTokenList,
 		"token.revoke":         d.rpcTokenRevoke,
+		"audit.recent":         d.rpcAuditRecent,
 	}
 	h, ok := handlers[method]
 	if !ok {
@@ -124,12 +125,19 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 			teaCount++
 		}
 	}
+	activeClients := 0
+	if cs.policy.Role == RoleAdmin {
+		d.clientsMu.RLock()
+		activeClients = len(d.clients)
+		d.clientsMu.RUnlock()
+	}
 	return proto.HostInfo{
 		HostID:        d.state.HostID,
 		Hostname:      d.hostname,
 		HCConnected:   d.hcOnline.Load(),
 		TeaCount:      teaCount,
 		TerminalCount: len(items),
+		ActiveClients: activeClients,
 		Version:       daemonVersion,
 		Role:          cs.policy.Role,
 		TokenID:       cs.policy.TokenID,

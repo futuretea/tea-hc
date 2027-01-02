@@ -83,3 +83,11 @@ type FilePutResult struct {
 	Final        bool   `json:"final"`
 	SHA256       string `json:"sha256,omitempty"`
 }
+
+// AuditRecentParams queries recent redacted audit entries on the daemon (admin-only).
+type AuditRecentParams struct {
+	Limit      int    `json:"limit,omitempty"`
+	TokenID    string `json:"tokenId,omitempty"`
+	Method     string `json:"method,omitempty"`
+	OnlyErrors bool   `json:"onlyErrors,omitempty"`
+}

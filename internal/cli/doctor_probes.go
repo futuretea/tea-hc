@@ -70,11 +70,15 @@ func probeLocalHC(ctx context.Context, sockPath string) doctorCheck {
 	start := time.Now()
 	terms, err := hcclient.New(sockPath).ListTerminals(hctx)
 	if err != nil {
+		hint := "Start herdr-core (e.g. run 'hc ls') or pass --hc-sock."
+		if _, lerr := exec.LookPath("hc"); lerr != nil {
+			hint = "Install herdr-core ('hc') and ensure 'hc' is in PATH, then run 'hc ls' to start herdr-core."
+		}
 		return doctorCheck{
 			Name:   "herdr_socket",
 			Status: "fail",
 			Detail: fmt.Sprintf("unreachable (%s): %v", sockPath, err),
-			Hint:   "Start herdr-core (e.g. run 'hc ls') or pass --hc-sock.",
+			Hint:   hint,
 		}
 	}
 	return doctorCheck{

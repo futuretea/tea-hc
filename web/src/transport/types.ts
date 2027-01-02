@@ -134,6 +134,126 @@ export interface AttachedPTY {
   detach(): Promise<void>;
 }
 
+export interface HostServiceStatus {
+  platform: string;
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  pid?: number;
+  binaryPath?: string;
+  servicePath?: string;
+  envPath?: string;
+  statePath?: string;
+  auditLogPath?: string;
+  logPath?: string;
+  errLogPath?: string;
+  localUrl?: string;
+  relayUrl?: string;
+  relayTokenSet: boolean;
+  webhookUrl?: string;
+  webhookSet: boolean;
+  preventSleep: boolean;
+  desktopNotify: boolean;
+  hcInstalled: boolean;
+  hcPath?: string;
+  lingerChecked?: boolean;
+  lingerEnabled?: boolean;
+  lingerHint?: string;
+}
+
+export interface LocalHostInfo {
+  hostId: string;
+  hostname: string;
+  hcConnected: boolean;
+  teaCount: number;
+  terminalCount: number;
+  activeClients?: number;
+  version: string;
+}
+
+export interface LocalHostServiceSnapshot {
+  service: HostServiceStatus;
+  hostInfo?: LocalHostInfo;
+}
+
+export interface ConfigureLocalHostInput {
+  relayUrl: string;
+  relayAuthToken?: string;
+  clearRelayToken?: boolean;
+  webhookUrl: string;
+  preventSleep: boolean;
+  desktopNotify: boolean;
+}
+
+export interface DoctorCheck {
+  name: string;
+  status: "pass" | "warn" | "fail" | "info";
+  detail: string;
+  hint?: string;
+  rttMs?: number;
+}
+
+export interface DoctorReport {
+  mode: string;
+  ok: boolean;
+  checks: DoctorCheck[];
+}
+
+export interface TokenSummary {
+  id: string;
+  label: string;
+  role: "readonly" | "agent" | "admin";
+  allowedRoots?: string[];
+  allowExec: boolean;
+  allowApprove: boolean;
+  createdAt: string;
+  expiresAt?: string;
+  expired?: boolean;
+}
+
+export interface CreateAgentTokenInput {
+  label: string;
+  role: "readonly" | "agent" | "admin";
+  allowedRoots?: string[];
+  allowExec: boolean;
+  allowApprove: boolean;
+  ttlSeconds?: number;
+}
+
+export interface CreateAgentTokenCopyResult {
+  token: TokenSummary;
+  copied: boolean;
+  offline?: boolean;
+  message: string;
+}
+
+export interface AuditEntry {
+  ts: string;
+  clientId: string;
+  tokenId: string;
+  role: string;
+  method: string;
+  sessionId?: string;
+  path?: string;
+  cwd?: string;
+  command?: string;
+  ok: boolean;
+  errorCode?: string;
+  ms: number;
+}
+
+export interface LocalHostControlAPI {
+  getService(): Promise<LocalHostServiceSnapshot>;
+  configureService(input: ConfigureLocalHostInput): Promise<LocalHostServiceSnapshot>;
+  controlService(action: "start" | "stop" | "restart"): Promise<LocalHostServiceSnapshot>;
+  runDoctor(): Promise<DoctorReport>;
+  listTokens(): Promise<TokenSummary[]>;
+  createAgentTokenAndCopy(input: CreateAgentTokenInput): Promise<CreateAgentTokenCopyResult>;
+  revokeToken(tokenId: string): Promise<void>;
+  listAudit(limit: number, onlyErrors: boolean, tokenId?: string): Promise<AuditEntry[]>;
+  readLogs(maxLines: number): Promise<string>;
+}
+
 /**
  * TeaHcTransport decouples the entire React UI from MyGo desktop IPC.
  * Desktop uses MyGoTransport; tests use MockTransport; future mobile H5/PWA
@@ -154,4 +274,5 @@ export interface TeaHcTransport {
     onData: (chunk: Uint8Array) => void,
     onClose: () => void,
   ): Promise<AttachedPTY>;
+  hostControl?: LocalHostControlAPI;
 }

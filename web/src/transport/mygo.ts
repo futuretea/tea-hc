@@ -1,9 +1,17 @@
 import type {
   AttachedPTY,
+  AuditEntry,
+  ConfigureLocalHostInput,
+  CreateAgentTokenCopyResult,
+  CreateAgentTokenInput,
+  DoctorReport,
   HostEvent,
   HostStatus,
+  LocalHostControlAPI,
+  LocalHostServiceSnapshot,
   PublicHostProfile,
   TeaHcTransport,
+  TokenSummary,
 } from "./types";
 import { createDemoTransport } from "./demo";
 
@@ -49,7 +57,25 @@ function encodeUTF8Base64(text: string): string {
 }
 
 export class MyGoTransport implements TeaHcTransport {
-  constructor(private readonly rt: MyGoRuntime) {}
+  readonly hostControl: LocalHostControlAPI;
+
+  constructor(private readonly rt: MyGoRuntime) {
+    this.hostControl = {
+      getService: () => this.rt.call<LocalHostServiceSnapshot>("DesktopAPI.GetLocalHostService"),
+      configureService: (input: ConfigureLocalHostInput) =>
+        this.rt.call<LocalHostServiceSnapshot>("DesktopAPI.ConfigureLocalHostService", input),
+      controlService: (action) =>
+        this.rt.call<LocalHostServiceSnapshot>("DesktopAPI.ControlLocalHostService", action),
+      runDoctor: () => this.rt.call<DoctorReport>("DesktopAPI.RunLocalDoctor"),
+      listTokens: () => this.rt.call<TokenSummary[]>("DesktopAPI.ListLocalTokens"),
+      createAgentTokenAndCopy: (input: CreateAgentTokenInput) =>
+        this.rt.call<CreateAgentTokenCopyResult>("DesktopAPI.CreateAgentTokenAndCopy", input),
+      revokeToken: (tokenId: string) => this.rt.call<void>("DesktopAPI.RevokeLocalToken", tokenId),
+      listAudit: (limit: number, onlyErrors: boolean, tokenId = "") =>
+        this.rt.call<AuditEntry[]>("DesktopAPI.ListLocalAudit", limit, onlyErrors, tokenId),
+      readLogs: (maxLines: number) => this.rt.call<string>("DesktopAPI.ReadLocalDaemonLogs", maxLines),
+    };
+  }
 
   listHosts(): Promise<PublicHostProfile[]> {
     return this.rt.call<PublicHostProfile[]>("DesktopAPI.ListHosts");

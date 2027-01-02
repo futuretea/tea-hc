@@ -677,3 +677,96 @@ func TestDaemonInteractionRespondVerification(t *testing.T) {
 		t.Fatalf("expected not_found for already-resolved interaction, got %v", err)
 	}
 }
+
+func TestAuditRecentAndActiveClientsAdminOnly(t *testing.T) {
+	dir := shortTempDir(t)
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	al, err := audit.NewFileLogger(auditPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+	defer al.Close()
+
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      &fakeHCBackend{},
+		AuditLogger:    al,
+		AuditLogPath:   auditPath,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	adminProf := hostclient.HostProfile{
+		ID:          "local",
+		Name:        "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}
+	adminClient, _, err := hostclient.DialOneShot(ctx, adminProf, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial admin: %v", err)
+	}
+	defer adminClient.Close()
+
+	rawTok, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "scoped-agent",
+		Role:  daemon.RoleAgent,
+	})
+	if err != nil {
+		t.Fatalf("token.create: %v", err)
+	}
+	var created proto.TokenCreateResult
+	_ = json.Unmarshal(rawTok, &created)
+	agentCode := d.StateSnapshot().Tokens[0].ConnectCode
+	agentClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "agent",
+		Name:        "agent",
+		LocalURL:    d.LocalURL() + "?room=" + mustRoutingToken(t, agentCode),
+		ConnectCode: agentCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	defer agentClient.Close()
+
+	// Admin sees ActiveClients >= 2 and can read audit.recent.
+	rawAdminInfo, err := adminClient.Request(ctx, "host.info", nil)
+	if err != nil {
+		t.Fatalf("admin host.info: %v", err)
+	}
+	var adminInfo proto.HostInfo
+	_ = json.Unmarshal(rawAdminInfo, &adminInfo)
+	if adminInfo.ActiveClients < 2 {
+		t.Fatalf("expected admin ActiveClients >= 2, got %d", adminInfo.ActiveClients)
+	}
+	rawAudit, err := adminClient.Request(ctx, "audit.recent", proto.AuditRecentParams{Limit: 10})
+	if err != nil || !strings.Contains(string(rawAudit), `"token.create"`) {
+		t.Fatalf("expected audit.recent to include token.create, got err=%v raw=%s", err, rawAudit)
+	}
+
+	// Non-admin agent MUST NOT see ActiveClients and MUST be forbidden from audit.recent.
+	rawAgentInfo, err := agentClient.Request(ctx, "host.info", nil)
+	if err != nil {
+		t.Fatalf("agent host.info: %v", err)
+	}
+	var agentInfo proto.HostInfo
+	_ = json.Unmarshal(rawAgentInfo, &agentInfo)
+	if agentInfo.ActiveClients != 0 {
+		t.Fatalf("expected agent ActiveClients to be omitted (0), got %d", agentInfo.ActiveClients)
+	}
+	_, err = agentClient.Request(ctx, "audit.recent", proto.AuditRecentParams{Limit: 5})
+	var re *hostclient.RPCError
+	if !errors.As(err, &re) || re.Code != "forbidden" {
+		t.Fatalf("expected forbidden for agent audit.recent, got %v", err)
+	}
+}

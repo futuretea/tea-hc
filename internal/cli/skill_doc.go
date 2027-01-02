@@ -46,7 +46,8 @@ HOST & DAEMON COMMANDS
   hosts                List configured hosts (redacted)
   host add|rm          Save or remove a host profile in hosts.json
   token create|ls|revoke  Manage scoped revocable pairing tokens (readonly/agent/admin)
-  daemon               Run host daemon bridging hc (+ optional tea) to local/LAN/relay
+  daemon               Run host daemon or manage background service (install|status|start|stop|restart|logs|uninstall)
+  audit                View or follow redacted host audit trail (local file or remote admin RPC)
   pair                 Print or --rotate the local host pairing URI
 
 OTHER
@@ -65,6 +66,8 @@ EXIT CODES
 
 var subcommandHelp = map[string]string{
 	"info":      "Usage: tea-hc info [--host <id>] [--json]\n",
+	"daemon":    "Usage:\n  tea-hc daemon [flags]                       Run host daemon in foreground\n  tea-hc daemon install [--relay <wss://...>] [--relay-token-stdin] [--prevent-sleep] [--no-desktop-notify]\n  tea-hc daemon status [--json]\n  tea-hc daemon start|stop|restart [--json]\n  tea-hc daemon logs [-n 50] [-f]\n  tea-hc daemon uninstall [--purge-env] --yes\n",
+	"audit":     "Usage: tea-hc audit [-n 25] [-f] [--errors] [--token <id>] [--file <path>] [--host <id>] [--json]\n",
 	"doctor":    "Usage: tea-hc doctor [--host <id> | --uri-stdin | env TEA_HC_PAIR_URI] [--relay <wss://...>] [--state <path>] [--hc-sock <path>] [--json]\n",
 	"token":     "Usage:\n  tea-hc token create --label <name> [--role readonly|agent|admin] [--root <dir>]... [--no-exec] [--allow-approve] [--ttl <dur>] [--prompt] [--copy] [--json]\n  tea-hc token ls [--json]\n  tea-hc token revoke <tokenId> --yes [--json]\n",
 	"cp":        "Usage: tea-hc cp (<local> :<remote> | :<remote> <local>) [--overwrite] [--json]\n",
@@ -88,7 +91,8 @@ var subcommandHelp = map[string]string{
 
 var skillDocText = skills.SkillMarkdown
 
-func formatAgentOnboardingPrompt(res proto.TokenCreateResult) (string, error) {
+// FormatAgentOnboardingPrompt builds a copy-pasteable onboarding prompt for an AI Agent.
+func FormatAgentOnboardingPrompt(res proto.TokenCreateResult) (string, error) {
 	uri := strings.TrimSpace(res.PairingURI)
 	if uri == "" {
 		return "", errors.New("cannot generate --prompt without a relay URL; start 'tea-hc daemon --relay wss://...' first")
@@ -130,7 +134,14 @@ func findClipboardCommand() ([]string, error) {
 	return nil, errors.New("no clipboard command found (install pbcopy, wl-copy, xclip, or xsel)")
 }
 
-func copyToClipboard(text string) error {
+// CheckClipboardAvailable verifies that a platform clipboard utility exists before minting tokens.
+func CheckClipboardAvailable() error {
+	_, err := findClipboardCommand()
+	return err
+}
+
+// CopyToClipboard writes text into the OS clipboard without printing it to stdout.
+func CopyToClipboard(text string) error {
 	argv, err := findClipboardCommand()
 	if err != nil {
 		return err

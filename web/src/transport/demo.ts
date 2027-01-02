@@ -10,6 +10,7 @@ import type {
   TranscriptEntry,
   TranscriptPage,
 } from "./types";
+import { createDemoHostControl } from "./demoHostControl";
 
 const DEMO_MODELS: ModelInfo[] = [
   { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4", reasoning: true },
@@ -275,6 +276,7 @@ export function createDemoTransport(): TeaHcTransport {
   });
 
   return {
+    hostControl: createDemoHostControl(),
     listHosts: async () => [...state.hosts],
     addHostByURI: async (name, uri) => addDemoHost(state, name, uri),
     removeHost: async (hostId) => {

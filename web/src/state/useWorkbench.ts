@@ -65,6 +65,11 @@ function useModelsSync(
   }, [transport, activeHostId, sessionId, teaBound, hostConnected, setModelsBySession]);
 }
 
+function pickNextActiveHost(cur: string, list: PublicHostProfile[]): string {
+  if (cur && list.some((h) => h.id === cur)) return cur;
+  return list[0]?.id || "";
+}
+
 function useHostBootstrap(
   transport: TeaHcTransport,
   dispatch: React.Dispatch<AppAction>,
@@ -96,22 +101,19 @@ function useHostBootstrap(
     [transport, dispatch],
   );
 
-  useEffect(() => {
-    let active = true;
-    void transport.listHosts().then((list) => {
-      if (!active) return;
-      setHosts(list);
-      setActiveHostId((cur) => cur || list[0]?.id || "");
-      for (const h of list) void loadHostData(h.id);
-    });
-    const unsub = transport.subscribeEvents((ev) => dispatch({ type: "host_event", ev }));
-    return () => {
-      active = false;
-      unsub();
-    };
-  }, [transport, loadHostData, dispatch, setHosts, setActiveHostId]);
+  const refreshHosts = useCallback(async () => {
+    const list = await transport.listHosts();
+    setHosts(list);
+    setActiveHostId((cur) => pickNextActiveHost(cur, list));
+    for (const h of list) void loadHostData(h.id);
+  }, [transport, loadHostData, setHosts, setActiveHostId]);
 
-  return loadHostData;
+  useEffect(() => {
+    void refreshHosts();
+    return transport.subscribeEvents((ev) => dispatch({ type: "host_event", ev }));
+  }, [transport, refreshHosts, dispatch]);
+
+  return { loadHostData, refreshHosts };
 }
 
 async function fetchMoreHistoryPage(
@@ -275,7 +277,7 @@ export function useWorkbenchController(transport: TeaHcTransport) {
   const [viewMode, setViewMode] = useState<"chat" | "screen">("chat");
   const [modelsBySession, setModelsBySession] = useState<Record<string, ModelInfo[]>>({});
 
-  const loadHostData = useHostBootstrap(transport, dispatch, setHosts, setActiveHostId);
+  const { loadHostData, refreshHosts } = useHostBootstrap(transport, dispatch, setHosts, setActiveHostId);
   useEnsureValidActiveHost(hosts, activeHostId, setActiveHostId, setActiveSessionId);
 
   const view = useMemo(
@@ -296,5 +298,5 @@ export function useWorkbenchController(transport: TeaHcTransport) {
     if (target) setViewMode(target.teaBound ? "chat" : "screen");
   };
 
-  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, ...hostActions, ...sessionActions };
+  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, refreshHosts, ...hostActions, ...sessionActions };
 }

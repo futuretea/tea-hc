@@ -383,3 +383,49 @@ describe("PairHostModal and TerminalView reconnect behavior", () => {
     await waitFor(() => expect(attachPTY).toHaveBeenCalledTimes(3));
   });
 });
+
+describe("Local Host Control (This Machine strip & 3-tab HostControlModal)", () => {
+  it("manages local service, doctor, agent tokens, and audit logs from Desktop UI", async () => {
+    const demo = createDemoTransport();
+    render(<App transport={demo} />);
+
+    // Sidebar status strip appears with live status and opens modal.
+    const strip = await screen.findByTestId("local-host-strip");
+    expect(within(strip).getByText(/Host Online/i)).toBeInTheDocument();
+    fireEvent.click(within(strip).getByTestId("manage-host-btn"));
+
+    const modal = await screen.findByTestId("host-control-modal");
+    expect(await within(modal).findByTestId("host-service-summary")).toHaveTextContent("Running (PID 48210)");
+
+    // Run Doctor inside Service & Relay tab.
+    fireEvent.click(within(modal).getByRole("button", { name: "Run Doctor" }));
+    expect(await within(modal).findByTestId("host-doctor-results")).toHaveTextContent("daemon_state");
+
+    // Stop Service flips status to Stopped.
+    fireEvent.click(within(modal).getByRole("button", { name: "Stop Service" }));
+    await waitFor(() => {
+      expect(within(modal).getByTestId("host-service-summary")).toHaveTextContent("Stopped");
+    });
+
+    // Switch to Agent Access tab, create & copy prompt, and revoke a token with 2-step confirm.
+    fireEvent.click(within(modal).getByRole("tab", { name: "Agent Access" }));
+    expect(within(modal).getByText("chatgpt-sandbox")).toBeInTheDocument();
+    fireEvent.click(within(modal).getByRole("button", { name: "Create & Copy Agent Prompt" }));
+    expect(await within(modal).findByTestId("token-copy-banner")).toHaveTextContent(/Copied onboarding prompt/i);
+
+    const revokeBtns = within(modal).getAllByRole("button", { name: "Revoke" });
+    fireEvent.click(revokeBtns[0]!);
+    fireEvent.click(within(modal).getByRole("button", { name: "Confirm" }));
+
+    // Switch to Activity & Logs tab and verify audit table + errors filter + daemon logs.
+    fireEvent.click(within(modal).getByRole("tab", { name: "Activity & Logs" }));
+    expect(within(modal).getByText("git status -sb")).toBeInTheDocument();
+    expect(within(modal).getByText("forbidden")).toBeInTheDocument();
+    fireEvent.click(within(modal).getByLabelText("Errors & denied only"));
+    await waitFor(() => {
+      expect(within(modal).queryByText("git status -sb")).toBeNull();
+      expect(within(modal).getByText("forbidden")).toBeInTheDocument();
+    });
+    expect(within(modal).getByText(/relay room connected/i)).toBeInTheDocument();
+  });
+});

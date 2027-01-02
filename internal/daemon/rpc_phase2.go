@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/daemon/fileops"
 	"github.com/futuretea/tea-hc/internal/proto"
 	"github.com/futuretea/tea-relay/pkg/e2e"
@@ -139,6 +140,29 @@ func (d *Daemon) rpcTokenList(_ context.Context, _ *clientSession, _ json.RawMes
 		out = append(out, t.Summary(now))
 	}
 	return map[string]any{"tokens": out}, nil, nil
+}
+
+func (d *Daemon) rpcAuditRecent(_ context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
+	var p proto.AuditRecentParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
+		}
+	}
+	path := strings.TrimSpace(d.opts.AuditLogPath)
+	if path == "" {
+		return map[string]any{"entries": []audit.Entry{}}, nil, nil
+	}
+	entries, err := audit.ReadRecent(path, audit.ReadOptions{
+		Limit:      p.Limit,
+		TokenID:    strings.TrimSpace(p.TokenID),
+		Method:     strings.TrimSpace(p.Method),
+		OnlyErrors: p.OnlyErrors,
+	})
+	if err != nil {
+		return nil, nil, &proto.RPCError{Code: "audit_error", Message: err.Error()}
+	}
+	return map[string]any{"entries": entries}, nil, nil
 }
 
 func (d *Daemon) rpcTokenRevoke(_ context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {

@@ -134,11 +134,13 @@ function EmptyWorkspaceActions({
   busy,
   onStart,
   onOpenPairModal,
+  onOpenHostControl,
 }: {
   hostConnected: boolean;
   busy: boolean;
   onStart: (kind: "tea" | "shell") => void;
   onOpenPairModal: () => void;
+  onOpenHostControl?: () => void;
 }) {
   return (
     <div className="empty-actions">
@@ -154,10 +156,17 @@ function EmptyWorkspaceActions({
           </button>
         </>
       ) : (
-        <button type="button" className="btn-secondary" onClick={onOpenPairModal}>
-          <IconPlus size={14} />
-          <span>Pair Remote Host</span>
-        </button>
+        <>
+          {onOpenHostControl && (
+            <button type="button" className="btn-primary" onClick={onOpenHostControl}>
+              <span>Configure This Machine</span>
+            </button>
+          )}
+          <button type="button" className="btn-secondary" onClick={onOpenPairModal}>
+            <IconPlus size={14} />
+            <span>Pair Remote Host</span>
+          </button>
+        </>
       )}
     </div>
   );
@@ -167,10 +176,12 @@ export function EmptyWorkspace({
   hostConnected,
   onCreateSession,
   onOpenPairModal,
+  onOpenHostControl,
 }: {
   hostConnected: boolean;
   onCreateSession: (kind: "tea" | "shell") => Promise<void>;
   onOpenPairModal: () => void;
+  onOpenHostControl?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -197,7 +208,13 @@ export function EmptyWorkspace({
             : "Start tea-hc daemon on the host machine, or pair and switch to another host in the sidebar."}
         </p>
         {error && <p className="field-error" role="alert">{error}</p>}
-        <EmptyWorkspaceActions hostConnected={hostConnected} busy={busy} onStart={startSession} onOpenPairModal={onOpenPairModal} />
+        <EmptyWorkspaceActions
+          hostConnected={hostConnected}
+          busy={busy}
+          onStart={startSession}
+          onOpenPairModal={onOpenPairModal}
+          onOpenHostControl={onOpenHostControl}
+        />
       </div>
     </div>
   );

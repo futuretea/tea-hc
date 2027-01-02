@@ -195,7 +195,7 @@ func checkMethodRole(p ClientPolicy, method string) *proto.RPCError {
 	switch method {
 	case "host.info", "sessions.list", "terminal.read", "session.history", "file.stat", "file.get":
 		return nil
-	case "token.create", "token.list", "token.revoke":
+	case "token.create", "token.list", "token.revoke", "audit.recent":
 		return &proto.RPCError{Code: "forbidden", Message: "admin role required for " + method}
 	}
 	if p.Role == RoleReadOnly {

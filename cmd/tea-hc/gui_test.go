@@ -290,3 +290,16 @@ func TestDesktopAPILifecycleHostPersistenceRPCAndPTY(t *testing.T) {
 		t.Fatalf("StreamPTY subscriber hung after host disconnect instead of receiving Closed=true")
 	}
 }
+
+func TestDesktopAPIRequestMethodAllowlistBlocksSecretRPCs(t *testing.T) {
+	dir := t.TempDir()
+	api := newDesktopAPIWithPaths(filepath.Join(dir, "hosts.json"), filepath.Join(dir, "missing.json"))
+	defer api.closeAll()
+
+	for _, blocked := range []string{"token.create", "token.revoke", "host.exec", "file.get", "file.put"} {
+		_, err := api.Request(context.Background(), "local", blocked, "{}")
+		if err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("expected allowlist rejection for %q, got %v", blocked, err)
+		}
+	}
+}

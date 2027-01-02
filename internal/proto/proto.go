@@ -67,6 +67,7 @@ type HostInfo struct {
 	HCConnected   bool     `json:"hcConnected"`
 	TeaCount      int      `json:"teaCount"`
 	TerminalCount int      `json:"terminalCount"`
+	ActiveClients int      `json:"activeClients,omitempty"`
 	Version       string   `json:"version"`
 	Role          string   `json:"role,omitempty"`
 	TokenID       string   `json:"tokenId,omitempty"`

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import type { HostStatus, PublicHostProfile, SessionItem } from "../transport/types";
+import type { HostStatus, LocalHostServiceSnapshot, PublicHostProfile, SessionItem } from "../transport/types";
 import { IconClose, IconPlus, IconTea, IconTerminal } from "./Icons";
-import { NewSessionDrawer, SidebarFooter, SidebarHostSection, SidebarToolbar } from "./SidebarControls";
+import { LocalHostStatusStrip, NewSessionDrawer, SidebarFooter, SidebarHostSection, SidebarToolbar } from "./SidebarControls";
 
 interface InboxSidebarProps {
   hosts: PublicHostProfile[];
@@ -13,6 +13,8 @@ interface InboxSidebarProps {
   open: boolean;
   hostConnected: boolean;
   theme: "dark" | "light";
+  localService?: LocalHostServiceSnapshot | null;
+  onOpenHostControl?: () => void;
   onSelectHost: (hostId: string) => void;
   onOpenPairModal: () => void;
   onRemoveHost: (hostId: string) => Promise<void>;
@@ -274,6 +276,12 @@ export function InboxSidebar(props: InboxSidebarProps) {
             onOpenNewTea={() => creator.open("tea")}
           />
         </div>
+        {props.onOpenHostControl && (
+          <LocalHostStatusStrip
+            snapshot={props.localService ?? null}
+            onOpenHostControl={props.onOpenHostControl}
+          />
+        )}
         <SidebarFooter theme={props.theme} onToggleTheme={props.onToggleTheme} />
       </aside>
     </>

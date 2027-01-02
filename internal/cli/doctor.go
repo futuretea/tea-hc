@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/hostsvc"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/hostclient"
 )
 
-type doctorCheck struct {
+// DoctorCheck describes one diagnostic check in a doctor report.
+type DoctorCheck struct {
 	Name   string `json:"name"`
 	Status string `json:"status"` // "pass" | "warn" | "fail" | "info"
 	Detail string `json:"detail"`
@@ -17,10 +20,27 @@ type doctorCheck struct {
 	RTTMs  int64  `json:"rttMs,omitempty"`
 }
 
-type doctorReport struct {
+// DoctorReport is the structured result of local host or remote client doctor checks.
+type DoctorReport struct {
 	Mode   string        `json:"mode"`
 	OK     bool          `json:"ok"`
-	Checks []doctorCheck `json:"checks"`
+	Checks []DoctorCheck `json:"checks"`
+}
+
+type doctorCheck = DoctorCheck
+type doctorReport = DoctorReport
+
+// RunHostDoctor executes the standard local host diagnostics (used by CLI, daemon install, and Desktop UI).
+func RunHostDoctor(ctx context.Context, statePath, relayURL, hcSock string) DoctorReport {
+	if strings.TrimSpace(statePath) == "" {
+		statePath = daemon.DefaultStatePath()
+	}
+	report, _ := runHostDoctor(ctx, globalOpts{}, doctorOpts{
+		relayURL:  relayURL,
+		statePath: statePath,
+		hcSock:    hcSock,
+	}, IO{DaemonStatePath: statePath}.normalize())
+	return report
 }
 
 type doctorOpts struct {
@@ -145,6 +165,9 @@ func runHostDoctor(ctx context.Context, g globalOpts, opts doctorOpts, stdio IO)
 	}
 
 	report.Checks = append(report.Checks, inspectOptionalTeaBinary())
+	if chk := inspectLinuxLingerCheck(opts.statePath); chk != nil {
+		report.Checks = append(report.Checks, *chk)
+	}
 	for _, c := range report.Checks {
 		if c.Status == "fail" {
 			report.OK = false
@@ -154,6 +177,19 @@ func runHostDoctor(ctx context.Context, g globalOpts, opts doctorOpts, stdio IO)
 		return report, ExitError
 	}
 	return report, ExitOK
+}
+
+func inspectLinuxLingerCheck(statePath string) *doctorCheck {
+	svcSt, err := hostsvc.Status("", statePath)
+	if err != nil || !svcSt.Installed || !svcSt.LingerChecked || svcSt.LingerEnabled {
+		return nil
+	}
+	return &doctorCheck{
+		Name:   "systemd_linger",
+		Status: "warn",
+		Detail: "systemd user linger is disabled (daemon may stop when SSH session closes)",
+		Hint:   svcSt.LingerHint,
+	}
 }
 
 func emitDoctorReport(g globalOpts, report doctorReport, exitCode int, stdio IO) int {

@@ -27,6 +27,11 @@ func main() {
 		switch os.Args[1] {
 		case "daemon":
 			os.Exit(runDaemonCLI(os.Args[2:]))
+		case "audit":
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			code := runAuditCLI(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			stop()
+			os.Exit(code)
 		case "pair":
 			os.Exit(runPairCLI(os.Args[2:], os.Stdout, os.Stderr))
 		default:
@@ -45,7 +50,12 @@ func main() {
 	}
 }
 
-func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, error) {
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, bool, error) {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	statePath := fs.String("state", daemon.DefaultStatePath(), "daemon.json state file path")
 	bridgeSock := fs.String("bridge-sock", "", "local Unix socket path for tea hc-bridge")
@@ -58,26 +68,20 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
 	disableExec := fs.Bool("disable-exec", false, "disable remote host.exec (hc machine.exec) RPC")
+	preventSleep := fs.Bool("prevent-sleep", envBool("TEA_HC_PREVENT_SLEEP"), "prevent macOS idle sleep while daemon runs (caffeinate -i)")
+	noDesktopNotify := fs.Bool("no-desktop-notify", envBool("TEA_HC_NO_DESKTOP_NOTIFY"), "disable native macOS approval notifications")
 	auditLogPath := fs.String("audit-log", audit.DefaultLogPath(), "0600 JSONL audit log path (empty disables audit logging)")
 	if err := fs.Parse(args); err != nil {
-		return daemon.Options{}, err
+		return daemon.Options{}, false, err
 	}
 
-	var sink notify.Sink = notify.NoopSink{}
-	if strings.TrimSpace(*webhookURL) != "" {
-		ws, err := notify.NewWebhookSink(*webhookURL, 5*time.Second)
-		if err != nil {
-			return daemon.Options{}, fmt.Errorf("invalid --notify-webhook: %w", err)
-		}
-		sink = ws
+	sink, err := buildDaemonNotifySink(*webhookURL, *noDesktopNotify)
+	if err != nil {
+		return daemon.Options{}, false, err
 	}
-	var auditLogger audit.Logger = audit.NoopLogger{}
-	if strings.TrimSpace(*auditLogPath) != "" {
-		al, err := audit.NewFileLogger(strings.TrimSpace(*auditLogPath), audit.DefaultMaxBytes, audit.DefaultBackups)
-		if err != nil {
-			return daemon.Options{}, fmt.Errorf("invalid --audit-log: %w", err)
-		}
-		auditLogger = al
+	auditLogger, cleanAuditPath, err := buildDaemonAuditLogger(*auditLogPath)
+	if err != nil {
+		return daemon.Options{}, false, err
 	}
 	return daemon.Options{
 		StatePath:       *statePath,
@@ -92,13 +96,47 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, err
 		DisableExec:     *disableExec,
 		NotifySink:      sink,
 		AuditLogger:     auditLogger,
+		AuditLogPath:    cleanAuditPath,
 		Logger:          logger,
-	}, nil
+	}, *preventSleep, nil
+}
+
+func buildDaemonNotifySink(webhookURL string, noDesktopNotify bool) (notify.Sink, error) {
+	var sinks []notify.Sink
+	if !noDesktopNotify {
+		sinks = append(sinks, notify.NewDesktopNotificationSink())
+	}
+	if strings.TrimSpace(webhookURL) != "" {
+		ws, err := notify.NewWebhookSink(webhookURL, 5*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --notify-webhook: %w", err)
+		}
+		sinks = append(sinks, ws)
+	}
+	if len(sinks) == 0 {
+		return notify.NoopSink{}, nil
+	}
+	return notify.MultiSink{Sinks: sinks}, nil
+}
+
+func buildDaemonAuditLogger(rawPath string) (audit.Logger, string, error) {
+	clean := strings.TrimSpace(rawPath)
+	if clean == "" {
+		return audit.NoopLogger{}, "", nil
+	}
+	al, err := audit.NewFileLogger(clean, audit.DefaultMaxBytes, audit.DefaultBackups)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid --audit-log: %w", err)
+	}
+	return al, clean, nil
 }
 
 func runDaemonCLI(args []string) int {
+	if len(args) > 0 && isDaemonServiceSubcommand(args[0]) {
+		return runDaemonSubcommand(args[0], args[1:], os.Stdout, os.Stderr)
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	opts, err := parseDaemonOptions(args, logger)
+	opts, preventSleep, err := parseDaemonOptions(args, logger)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tea-hc daemon: %v\n", err)
 		return 1
@@ -118,6 +156,9 @@ func runDaemonCLI(args []string) int {
 		return 1
 	}
 	defer d.Close()
+
+	stopSleep := startIdleSleepGuard(preventSleep, logger)
+	defer stopSleep()
 
 	// Never log connectCode, pairing URI, or relay auth token.
 	logger.Info("tea-hc daemon started",

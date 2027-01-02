@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { HostStatus, PublicHostProfile } from "../transport/types";
+import type { HostStatus, LocalHostServiceSnapshot, PublicHostProfile } from "../transport/types";
 import { IconClose, IconMoon, IconPlus, IconSearch, IconServer, IconSun, IconTea, IconTerminal, IconTrash } from "./Icons";
 
 function HostRemoveConfirm({
@@ -223,6 +223,41 @@ export function SidebarToolbar({
           <span>Shell</span>
         </button>
       </div>
+    </div>
+  );
+}
+
+function describeLocalHostStrip(snapshot: LocalHostServiceSnapshot | null) {
+  const s = snapshot?.service;
+  if (!s) return { dot: "is-idle", sub: "Checking host...", action: "Manage" };
+  if (!s.installed) return { dot: "is-idle", sub: "Host Not Set Up", action: "Set Up" };
+  if (!s.running) return { dot: "is-stopped", sub: "Host Stopped", action: "Manage" };
+  const mode = s.relayUrl ? "Relay" : "Local";
+  const clients = snapshot.hostInfo?.activeClients;
+  const suffix = typeof clients === "number" ? ` · ${clients} client${clients === 1 ? "" : "s"}` : "";
+  return { dot: "is-online", sub: `Host Online · ${mode}${suffix}`, action: "Manage" };
+}
+
+export function LocalHostStatusStrip({
+  snapshot,
+  onOpenHostControl,
+}: {
+  snapshot: LocalHostServiceSnapshot | null;
+  onOpenHostControl: () => void;
+}) {
+  const info = describeLocalHostStrip(snapshot);
+  return (
+    <div className="local-host-strip" data-testid="local-host-strip">
+      <div className="local-host-strip-meta">
+        <span className={`local-host-dot ${info.dot}`} />
+        <div className="local-host-strip-text">
+          <div className="local-host-strip-title">This Machine</div>
+          <div className="local-host-strip-sub">{info.sub}</div>
+        </div>
+      </div>
+      <button type="button" className="btn-subtle btn-xs" onClick={onOpenHostControl} data-testid="manage-host-btn">
+        {info.action}
+      </button>
     </div>
   );
 }

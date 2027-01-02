@@ -204,7 +204,7 @@ func emitTokenCreateResult(g globalOpts, res proto.TokenCreateResult, opts token
 	var promptText string
 	if opts.prompt {
 		var err error
-		promptText, err = formatAgentOnboardingPrompt(res)
+		promptText, err = FormatAgentOnboardingPrompt(res)
 		if err != nil {
 			fmt.Fprintf(stdio.Stderr, "tea-hc token create: %v (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", err, res.Token.ID, res.Token.ID)
 			return ExitError
@@ -238,7 +238,7 @@ func emitTokenClipboardResult(g globalOpts, res proto.TokenCreateResult, promptT
 		fmt.Fprintf(stdio.Stderr, "tea-hc token create: cannot --copy without a relay pairing URI (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", res.Token.ID, res.Token.ID)
 		return ExitError
 	}
-	if err := copyToClipboard(clipPayload); err != nil {
+	if err := CopyToClipboard(clipPayload); err != nil {
 		fmt.Fprintf(stdio.Stderr, "tea-hc token create: clipboard copy failed: %v (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", err, res.Token.ID, res.Token.ID)
 		return ExitError
 	}

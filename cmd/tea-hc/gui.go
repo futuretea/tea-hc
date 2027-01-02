@@ -51,6 +51,8 @@ type DesktopAPI struct {
 	rootCancel      context.CancelFunc
 	store           *hostclient.ProfileStore
 	daemonStatePath string
+	daemonEnvPath   string
+	auditLogPath    string
 	storeMu         sync.Mutex
 
 	mu       sync.RWMutex
@@ -109,25 +111,90 @@ func (a *DesktopAPI) loadInitialHosts() {
 	}
 }
 
+func (a *DesktopAPI) reloadLocalHost() {
+	if a.daemonStatePath == "" {
+		return
+	}
+	st, err := daemon.LoadState(a.daemonStatePath)
+	if err != nil || st.LocalURL == "" || st.ConnectCode == "" {
+		a.mu.Lock()
+		old := a.clients["local"]
+		delete(a.clients, "local")
+		a.mu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		return
+	}
+	localProf := hostclient.HostProfile{
+		ID:          "local",
+		Name:        "This Machine (Local)",
+		LocalURL:    st.LocalURL,
+		ConnectCode: st.ConnectCode,
+		IsLocal:     true,
+	}
+	a.mu.Lock()
+	replaced := false
+	for i := range a.profiles {
+		if a.profiles[i].IsLocal {
+			a.profiles[i] = localProf
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		a.profiles = append([]hostclient.HostProfile{localProf}, a.profiles...)
+	}
+	a.mu.Unlock()
+	a.startClient(localProf)
+}
+
 func (a *DesktopAPI) startClient(p hostclient.HostProfile) {
+	a.mu.Lock()
+	if a.rootCtx.Err() != nil {
+		a.mu.Unlock()
+		return
+	}
+	old := a.clients[p.ID]
+	delete(a.clients, p.ID)
+	a.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+
 	c := hostclient.NewClient(p)
 	if err := c.Start(a.rootCtx); err != nil {
 		return
 	}
 	a.mu.Lock()
-	old := a.clients[p.ID]
+	if a.rootCtx.Err() != nil {
+		a.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	prev := a.clients[p.ID]
 	a.clients[p.ID] = c
 	a.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
+	if prev != nil {
+		_ = prev.Close()
 	}
 
 	go a.forwardClientEvents(c)
 	go a.forwardClientPTY(p.ID, c)
 }
 
+func (a *DesktopAPI) isCurrentClient(hostID string, c *hostclient.Client) bool {
+	a.mu.RLock()
+	cur := a.clients[hostID]
+	a.mu.RUnlock()
+	return cur == c
+}
+
 func (a *DesktopAPI) forwardClientEvents(c *hostclient.Client) {
 	for ev := range c.Events() {
+		if !a.isCurrentClient(ev.HostID, c) {
+			continue
+		}
 		if ev.Event == "host.status" {
 			var st hostclient.Status
 			if json.Unmarshal(ev.Data, &st) == nil && st.State != "connected" {
@@ -275,8 +342,25 @@ func (a *DesktopAPI) GetHostStatus(hostID string) (hostclient.Status, error) {
 	return c.Status(), nil
 }
 
-// Request forwards a whitelisted RPC method over the host's E2E session.
+var allowedDesktopRPCMethods = map[string]bool{
+	"host.info":            true,
+	"sessions.list":        true,
+	"session.create":       true,
+	"session.kill":         true,
+	"session.history":      true,
+	"session.models":       true,
+	"session.prompt":       true,
+	"session.abort":        true,
+	"session.set_model":    true,
+	"session.set_thinking": true,
+	"interaction.respond":  true,
+}
+
+// Request forwards an explicitly allowlisted non-secret UI RPC method over the host's E2E session.
 func (a *DesktopAPI) Request(ctx context.Context, hostID, method, paramsJSON string) (string, error) {
+	if !allowedDesktopRPCMethods[method] {
+		return "", errors.New("RPC method not allowed from desktop WebView")
+	}
 	a.mu.RLock()
 	c := a.clients[hostID]
 	a.mu.RUnlock()

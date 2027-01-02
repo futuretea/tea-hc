@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/futuretea/tea-hc/internal/cli"
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-relay/pkg/e2e"
 )
 
@@ -91,15 +94,65 @@ func TestRunPairCLIFormatsAndRotatesConnectCode(t *testing.T) {
 
 func TestParseDaemonOptionsValidation(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	opts, err := parseDaemonOptions([]string{"-local-addr", "127.0.0.1:0", "-tea-bin", "/bin/echo"}, logger)
+	opts, preventSleep, err := parseDaemonOptions([]string{"-local-addr", "127.0.0.1:0", "-tea-bin", "/bin/echo", "-prevent-sleep"}, logger)
 	if err != nil {
 		t.Fatalf("parseDaemonOptions: %v", err)
 	}
-	if opts.LocalListenAddr != "127.0.0.1:0" || opts.TeaBinary != "/bin/echo" {
-		t.Fatalf("unexpected options: %+v", opts)
+	if opts.LocalListenAddr != "127.0.0.1:0" || opts.TeaBinary != "/bin/echo" || !preventSleep {
+		t.Fatalf("unexpected options: %+v preventSleep=%v", opts, preventSleep)
 	}
 
-	if _, err := parseDaemonOptions([]string{"-notify-webhook", "ftp://bad.example.com"}, logger); err == nil {
+	if _, _, err := parseDaemonOptions([]string{"-notify-webhook", "ftp://bad.example.com"}, logger); err == nil {
 		t.Fatalf("expected error on invalid webhook scheme")
+	}
+}
+
+func TestRunAuditCLIAndDaemonSubcommands(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	al, err := audit.NewFileLogger(auditPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+	al.Record(audit.Entry{ClientID: "c1", TokenID: "tok-1", Role: "agent", Method: "host.exec", Command: "git status", OK: true, DurationMs: 12})
+	al.Record(audit.Entry{ClientID: "c1", TokenID: "tok-1", Role: "agent", Method: "interaction.respond", OK: false, ErrorCode: "forbidden", DurationMs: 1})
+	_ = al.Close()
+
+	var out, errBuf bytes.Buffer
+	code := runAuditCLI(context.Background(), []string{"--file", auditPath, "--errors"}, &out, &errBuf)
+	if code != cli.ExitOK || !strings.Contains(out.String(), "ERR:forbidden") || strings.Contains(out.String(), "git status") {
+		t.Fatalf("unexpected audit --errors output: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runDaemonSubcommand("uninstall", []string{"--state", filepath.Join(dir, "daemon.json")}, &out, &errBuf)
+	if code != cli.ExitUsage || !strings.Contains(errBuf.String(), "--yes") {
+		t.Fatalf("expected uninstall without --yes to fail with usage, got code=%d err=%q", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runDaemonSubcommand("status", []string{"--env", filepath.Join(dir, "daemon.env"), "--state", filepath.Join(dir, "daemon.json"), "--json"}, &out, &errBuf)
+	if code != cli.ExitOK || !strings.Contains(out.String(), `"service"`) {
+		t.Fatalf("unexpected daemon status --json: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Verify audit error scrubbing strips pairing URI, connectCode, and derived routingToken.
+	rawCode := bytes.Repeat([]byte{0x42}, e2e.ConnectCodeSize)
+	uri, err := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: "wss://relay.example.com", ConnectCode: rawCode})
+	if err != nil {
+		t.Fatalf("FormatPairingURI: %v", err)
+	}
+	rt, _ := e2e.DeriveRoutingToken(rawCode)
+	prof, secrets, err := resolveAuditRemoteProfile(auditCLIFlags{uri: uri})
+	if err != nil || prof.ConnectCode == "" {
+		t.Fatalf("resolveAuditRemoteProfile: err=%v", err)
+	}
+	scrubbed := scrubAuditText("dial wss://relay.example.com/ws?room="+rt+" code="+prof.ConnectCode+" uri="+uri, secrets)
+	for _, secret := range []string{rt, prof.ConnectCode, uri} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("scrubAuditText leaked secret %q in %q", secret, scrubbed)
+		}
 	}
 }

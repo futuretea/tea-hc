@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChatView } from "./components/ChatView";
+import { HostControlModal } from "./components/HostControlModal";
 import { InboxSidebar } from "./components/InboxSidebar";
 import { PairHostModal } from "./components/PairHostModal";
 import { TerminalView } from "./components/TerminalView";
@@ -7,7 +8,7 @@ import { ConnectionBanner, EmptyWorkspace, WorkspaceHeader } from "./components/
 import type { AppAction, SessionChatState } from "./state/reducer";
 import { useWorkbenchController } from "./state/useWorkbench";
 import { createDefaultTransport } from "./transport/mygo";
-import type { ModelInfo, SessionItem, TeaHcTransport } from "./transport/types";
+import type { LocalHostServiceSnapshot, ModelInfo, SessionItem, TeaHcTransport } from "./transport/types";
 
 interface AppProps {
   transport?: TeaHcTransport;
@@ -36,6 +37,7 @@ interface ActiveSessionPaneProps {
   dispatch: React.Dispatch<AppAction>;
   onCreateSession: (kind: "tea" | "shell") => Promise<void>;
   onOpenPairModal: () => void;
+  onOpenHostControl?: () => void;
   onLoadMore: () => Promise<void>;
 }
 
@@ -47,6 +49,7 @@ function ActiveSessionPane(props: ActiveSessionPaneProps) {
         hostConnected={hostConnected}
         onCreateSession={props.onCreateSession}
         onOpenPairModal={props.onOpenPairModal}
+        onOpenHostControl={props.onOpenHostControl}
       />
     );
   }
@@ -103,12 +106,14 @@ function WorkbenchMainPanel({
   theme,
   onToggleSidebar,
   onOpenPairModal,
+  onOpenHostControl,
 }: {
   transport: TeaHcTransport;
   wb: ReturnType<typeof useWorkbenchController>;
   theme: "dark" | "light";
   onToggleSidebar: () => void;
   onOpenPairModal: () => void;
+  onOpenHostControl?: () => void;
 }) {
   return (
     <main className="main-panel">
@@ -133,22 +138,47 @@ function WorkbenchMainPanel({
         dispatch={wb.dispatch}
         onCreateSession={(kind) => wb.createSession(kind)}
         onOpenPairModal={onOpenPairModal}
+        onOpenHostControl={onOpenHostControl}
         onLoadMore={wb.loadMore}
       />
     </main>
   );
 }
 
+function useLocalHostService(transport: TeaHcTransport) {
+  const [localService, setLocalService] = useState<LocalHostServiceSnapshot | null>(null);
+  useEffect(() => {
+    if (!transport.hostControl) return;
+    let active = true;
+    void transport.hostControl
+      .getService()
+      .then((snap) => {
+        if (active) setLocalService(snap);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [transport]);
+  return { localService, setLocalService };
+}
+
 export function App({ transport: injectedTransport }: AppProps) {
   const transport = useMemo(() => injectedTransport ?? createDefaultTransport(), [injectedTransport]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
+  const [hostModalOpen, setHostModalOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">(getInitialTheme);
   const wb = useWorkbenchController(transport);
+  const { localService, setLocalService } = useLocalHostService(transport);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+
+  const handleServiceChanged = useCallback(
+    (snap: LocalHostServiceSnapshot) => { setLocalService(snap); void wb.refreshHosts(); },
+    [setLocalService, wb.refreshHosts],
+  );
+  const openHostControl = transport.hostControl ? () => setHostModalOpen(true) : undefined;
 
   return (
     <div className="workbench-shell">
@@ -162,13 +192,12 @@ export function App({ transport: injectedTransport }: AppProps) {
         open={sidebarOpen}
         hostConnected={wb.hostConnected}
         theme={theme}
+        localService={localService}
+        onOpenHostControl={openHostControl}
         onSelectHost={wb.selectHost}
         onOpenPairModal={() => setPairOpen(true)}
         onRemoveHost={wb.removeHost}
-        onSelectSession={(sid) => {
-          wb.selectSession(sid);
-          setSidebarOpen(false);
-        }}
+        onSelectSession={(sid) => { wb.selectSession(sid); setSidebarOpen(false); }}
         onCreateSession={wb.createSession}
         onKillSession={wb.killSession}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -180,8 +209,12 @@ export function App({ transport: injectedTransport }: AppProps) {
         theme={theme}
         onToggleSidebar={() => setSidebarOpen((o) => !o)}
         onOpenPairModal={() => setPairOpen(true)}
+        onOpenHostControl={openHostControl}
       />
       <PairHostModal open={pairOpen} onClose={() => setPairOpen(false)} onAddHost={wb.addHost} />
+      {transport.hostControl && (
+        <HostControlModal open={hostModalOpen} hostControl={transport.hostControl} onClose={() => setHostModalOpen(false)} onServiceChanged={handleServiceChanged} />
+      )}
     </div>
   );
 }

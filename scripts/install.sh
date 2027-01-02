@@ -148,6 +148,22 @@ STAGE_TMP=""
 echo "Installed tea-hc to ${TARGET_PATH}" >&2
 "${TARGET_PATH}" version >&2 || true
 
+AUTO_RESTART="${TEA_HC_AUTO_RESTART:-0}"
+for arg in "$@"; do
+  if [ "$arg" = "--restart" ]; then
+    AUTO_RESTART="1"
+  fi
+done
+
+if "${TARGET_PATH}" daemon status --json 2>/dev/null | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then
+  if [ "$AUTO_RESTART" = "1" ]; then
+    echo "Restarting running tea-hc daemon service..." >&2
+    "${TARGET_PATH}" daemon restart >&2 || true
+  else
+    echo "Tip: a background tea-hc daemon is running; run 'tea-hc daemon restart' to load the new binary." >&2
+  fi
+fi
+
 case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)

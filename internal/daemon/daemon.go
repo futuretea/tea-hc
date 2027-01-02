@@ -109,6 +109,7 @@ type Options struct {
 	MaxDirectConns   int
 	NotifySink       notify.Sink
 	AuditLogger      audit.Logger
+	AuditLogPath     string
 	Logger           *slog.Logger
 }
 
