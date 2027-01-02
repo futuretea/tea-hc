@@ -8,13 +8,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/futuretea/tea-hc/internal/daemon"
 	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/daemon/fileops"
@@ -387,4 +392,288 @@ func mustRoutingToken(t *testing.T, encodedCode string) string {
 		t.Fatalf("derive routing token: %v", err)
 	}
 	return rt
+}
+
+type multiRoomRelayTracker struct {
+	mu    sync.Mutex
+	rooms map[string]int
+}
+
+func newMultiRoomRelayTracker() *multiRoomRelayTracker {
+	return &multiRoomRelayTracker{rooms: make(map[string]int)}
+}
+
+func (m *multiRoomRelayTracker) activeRooms() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, c := range m.rooms {
+		if c > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *multiRoomRelayTracker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/ws/host" {
+		http.NotFound(w, r)
+		return
+	}
+	room := r.URL.Query().Get("room")
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.rooms[room]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.rooms[room]--
+		m.mu.Unlock()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+	for {
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+	}
+}
+
+func TestDaemonOnlineTokenExpiryQuotaAndResourceReclamation(t *testing.T) {
+	dir := shortTempDir(t)
+	relayTracker := newMultiRoomRelayTracker()
+	relaySrv := httptest.NewServer(relayTracker)
+	defer relaySrv.Close()
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	statePath := filepath.Join(dir, "daemon.json")
+	d, err := daemon.New(daemon.Options{
+		StatePath:      statePath,
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      &fakeHCBackend{},
+		RelayURL:       relayWS,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("admin DialOneShot: %v", err)
+	}
+	defer adminClient.Close()
+
+	for i := range daemon.MaxScopedTokens {
+		if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+			Label:      "short-" + string(rune('a'+i)),
+			Role:       daemon.RoleAgent,
+			TTLSeconds: 1,
+		}); err != nil {
+			t.Fatalf("token.create[%d]: %v", i, err)
+		}
+	}
+	// While all 8 are unexpired, the 9th must fail with limit_exceeded.
+	_, err = adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "blocked-9th",
+		Role:  daemon.RoleAgent,
+	})
+	var re *hostclient.RPCError
+	if !errors.As(err, &re) || re.Code != "limit_exceeded" {
+		t.Fatalf("expected limit_exceeded for 9th active token, got %v", err)
+	}
+
+	// Wait for all 8 scoped tokens to expire naturally and verify relay rooms drop back to 1 (primary only).
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if relayTracker.activeRooms() == 1 && len(d.StateSnapshot().Tokens) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := relayTracker.activeRooms(); got != 1 {
+		t.Fatalf("expected expired token relay rooms to be released (want 1 primary room, got %d)", got)
+	}
+	if got := len(d.StateSnapshot().Tokens); got != 0 {
+		t.Fatalf("expected expired tokens to be reaped from daemon state, got %d remaining", got)
+	}
+
+	// Creating the 9th token after natural expiry must now succeed and persist cleanly.
+	raw9, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label:      "recovered-9th",
+		Role:       daemon.RoleAgent,
+		TTLSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("expected 9th token after expiry to succeed, got %v", err)
+	}
+	var res9 proto.TokenCreateResult
+	_ = json.Unmarshal(raw9, &res9)
+	reloaded, err := daemon.LoadState(statePath)
+	if err != nil || len(reloaded.Tokens) != 1 || reloaded.Tokens[0].ID != res9.Token.ID {
+		t.Fatalf("persisted state after expiry recovery mismatch: err=%v tokens=%d", err, len(reloaded.Tokens))
+	}
+}
+
+func TestDaemonInteractionRespondVerification(t *testing.T) {
+	dir := shortTempDir(t)
+	bridgeSock := filepath.Join(dir, "bridge.sock")
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: bridgeSock,
+		HCBackend:      &fakeHCBackend{},
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	// Connect a mock tea process directly over bridge.sock.
+	conn, err := net.Dial("unix", bridgeSock)
+	if err != nil {
+		t.Fatalf("dial bridge.sock: %v", err)
+	}
+	defer conn.Close()
+
+	var connMu sync.Mutex
+	writeLine := func(v any) {
+		b, _ := json.Marshal(v)
+		connMu.Lock()
+		_, _ = conn.Write(append(b, '\n'))
+		connMu.Unlock()
+	}
+	writeLine(map[string]any{
+		"type":         "hello",
+		"protocol":     1,
+		"hcTerminalId": "t1",
+		"pid":          1234,
+		"cwd":          dir,
+		"sessionId":    "s1",
+		"status":       "blocked",
+		"pendingInteractions": []map[string]any{
+			{"kind": "confirm", "requestId": "req-reject", "title": "Confirm", "message": "ok?"},
+			{"kind": "confirm", "requestId": "req-tui", "title": "Confirm TUI", "message": "ok?"},
+			{"kind": "confirm", "requestId": "req-ok", "title": "Confirm OK", "message": "ok?"},
+		},
+	})
+
+	var mode atomic.Int32 // 0=reject(no close), 1=tui race, 2=accept
+	go func() {
+		buf := make([]byte, 64*1024)
+		var rem []byte
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			rem = append(rem, buf[:n]...)
+			for {
+				idx := bytes.IndexByte(rem, '\n')
+				if idx < 0 {
+					break
+				}
+				line := rem[:idx]
+				rem = rem[idx+1:]
+				var cmd struct {
+					ID        string `json:"id"`
+					Type      string `json:"type"`
+					RequestID string `json:"requestId"`
+				}
+				if json.Unmarshal(line, &cmd) != nil || cmd.Type != "interaction_respond" {
+					continue
+				}
+				switch cmd.RequestID {
+				case "req-reject":
+					// Simulate tea rejecting invalid payload: ACK cmd_result ok=true, but NEVER emit interaction_closed!
+					writeLine(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				case "req-tui":
+					// Simulate concurrent local TUI resolution winning the race.
+					writeLine(map[string]any{"type": "interaction_closed", "requestId": cmd.RequestID, "reason": "resolved_by_tui"})
+					writeLine(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				case "req-ok":
+					_ = mode.Load()
+					writeLine(map[string]any{"type": "interaction_closed", "requestId": cmd.RequestID, "reason": "resolved_by_external"})
+					writeLine(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				}
+			}
+		}
+	}()
+
+	// Wait until mock tea session binds.
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID:          "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("admin DialOneShot: %v", err)
+	}
+	defer adminClient.Close()
+
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		raw, err := adminClient.Request(ctx, "sessions.list", nil)
+		if err == nil && strings.Contains(string(raw), `"req-ok"`) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// 1. Rejected payload (stays pending despite cmd_result ok=true) MUST return tea_rejected error!
+	_, err = adminClient.Request(ctx, "interaction.respond", proto.InteractionRespondParams{
+		SessionID: "hc:t1",
+		RequestID: "req-reject",
+		Response:  json.RawMessage(`{"approved":true}`),
+	})
+	var re *hostclient.RPCError
+	if !errors.As(err, &re) || re.Code != "tea_rejected" {
+		t.Fatalf("expected tea_rejected when interaction remains pending, got %v", err)
+	}
+
+	// 2. Concurrent local TUI resolution MUST return conflict error (not false success)!
+	_, err = adminClient.Request(ctx, "interaction.respond", proto.InteractionRespondParams{
+		SessionID: "hc:t1",
+		RequestID: "req-tui",
+		Response:  json.RawMessage(`{"kind":"approved"}`),
+	})
+	if !errors.As(err, &re) || re.Code != "conflict" {
+		t.Fatalf("expected conflict on resolved_by_tui race, got %v", err)
+	}
+
+	// 3. Valid external resolution MUST succeed with resolved=true and reason=resolved_by_external!
+	rawOK, err := adminClient.Request(ctx, "interaction.respond", proto.InteractionRespondParams{
+		SessionID: "hc:t1",
+		RequestID: "req-ok",
+		Response:  json.RawMessage(`{"kind":"approved"}`),
+	})
+	if err != nil || !strings.Contains(string(rawOK), `"resolved_by_external"`) {
+		t.Fatalf("expected resolved_by_external success, got err=%v raw=%s", err, rawOK)
+	}
+
+	// 4. Responding again to an already-resolved interaction MUST fail with not_found!
+	_, err = adminClient.Request(ctx, "interaction.respond", proto.InteractionRespondParams{
+		SessionID: "hc:t1",
+		RequestID: "req-ok",
+		Response:  json.RawMessage(`{"kind":"approved"}`),
+	})
+	if !errors.As(err, &re) || re.Code != "not_found" {
+		t.Fatalf("expected not_found for already-resolved interaction, got %v", err)
+	}
 }

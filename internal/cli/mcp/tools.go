@@ -44,6 +44,9 @@ func toolDefinitions() []toolSpec {
 		{Name: "exec", Description: "Run a one-shot command on the remote host via hc machine.exec.", InputSchema: objSchema(map[string]any{
 			"argv": strArr("Command argv"), "line": strProp("Shell command line"), "cwd": strProp("Working directory"), "timeoutSec": numProp("Timeout in seconds"),
 		})},
+		{Name: "ask", Description: "Delegate a coding task to remote @futuretea/tea in one call (creates/reuses tea session, waits for settle, returns final reply).", InputSchema: objSchema(map[string]any{
+			"prompt": strProp("Task prompt for remote tea"), "cwd": strProp("Working directory"), "sessionId": strProp("Optional existing tea session ID to reuse"), "name": strProp("Optional session name"), "keep": boolProp("Keep newly created tea session alive after reply"), "timeoutSec": numProp("Wait timeout seconds (1..300)"),
+		}, "prompt")},
 		{Name: "terminal_new", Description: "Start a persistent herdr terminal or tea session.", InputSchema: objSchema(map[string]any{
 			"kind": strProp("shell or tea"), "cwd": strProp("Working directory"), "name": strProp("Optional name"), "argv": strArr("Command argv"), "line": strProp("Shell line"),
 		})},
@@ -101,6 +104,7 @@ func (s *Server) toolHandlers() map[string]toolHandler {
 		"host_info":          func(ctx context.Context, _ json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "host.info", nil, t) },
 		"sessions_list":      func(ctx context.Context, _ json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "sessions.list", nil, t) },
 		"exec":               s.toolExec,
+		"ask":                s.toolAsk,
 		"terminal_new":       func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.create", a, t) },
 		"terminal_read":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "terminal.read", a, t) },
 		"terminal_send":      s.toolTerminalSend,

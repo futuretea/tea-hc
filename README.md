@@ -28,9 +28,9 @@ tea-hc daemon --relay wss://relay.example.com
 # 2. Verify local hc socket, daemon state, and relay /healthz
 tea-hc doctor
 
-# 3. Print admin pairing URI, or mint a revocable scoped token for an external agent
+# 3. Print admin pairing URI, or generate a one-paste onboarding prompt for an AI Agent
 tea-hc pair
-tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 24h
+tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 168h --prompt --copy
 tea-hc token ls
 tea-hc token revoke <tokenId> --yes
 ```
@@ -44,11 +44,12 @@ For persistent background operation, see [deploy/tea-hc-daemon.service](deploy/t
 For ChatGPT Skills, Codex, Claude, or other AI agents, use the bundled Agent Skill at [skills/tea-hc/SKILL.md](skills/tea-hc/SKILL.md) (also packaged as `tea-hc-skill.zip` via `make skill-zip` / GitHub Releases, and embedded verbatim in `tea-hc --skill`).
 
 ```bash
-export TEA_HC_PAIR_URI='tea-hc://connect?...'
+# Save default host once (idempotent; persists 0600 hosts.json across subshells)
+printf '%s' 'tea-hc://connect?...' | tea-hc host add main --uri-stdin >/dev/null
 
-tea-hc doctor --json
 tea-hc info --json
 tea-hc exec --cwd /srv/app -- git status -s
+tea-hc ask --cwd /srv/app "Summarize failing tests and propose a minimal fix"
 tea-hc cp ./patch.diff :/srv/app/patch.diff --overwrite --json
 tea-hc ls --json
 tea-hc new --cwd /srv/app --name tests -- go test ./...

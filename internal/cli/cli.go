@@ -122,6 +122,7 @@ func commandTable() map[string]cmdHandler {
 		"host":      func(_ context.Context, g globalOpts, a []string, s IO) int { return cmdHost(g, a, s) },
 		"ls":        cmdList,
 		"list":      cmdList,
+		"ask":       cmdAsk,
 		"new":       cmdNew,
 		"kill":      cmdKill,
 		"exec":      cmdExec,

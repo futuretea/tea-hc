@@ -16,10 +16,12 @@ import (
 )
 
 const (
-	defaultConnectTimeout = 12 * time.Second
-	defaultRPCTimeout     = 20 * time.Second
-	clientRPCGraceBuffer  = 5 * time.Second
-	maxSecretStdinBytes   = 8 * 1024
+	defaultConnectTimeout     = 25 * time.Second
+	defaultDialAttemptTimeout = 12 * time.Second
+	connectRetryBackoff       = 400 * time.Millisecond
+	defaultRPCTimeout         = 20 * time.Second
+	clientRPCGraceBuffer      = 5 * time.Second
+	maxSecretStdinBytes       = 8 * 1024
 )
 
 func loadKnownHosts(stdio IO) []hostclient.HostProfile {
@@ -141,18 +143,62 @@ func connectTarget(ctx context.Context, stdio IO, g globalOpts) (*targetConn, in
 		fmt.Fprintf(stdio.Stderr, "tea-hc: %s\n", scrubSecrets(err.Error(), secrets))
 		return nil, code
 	}
-	dialTimeout := defaultConnectTimeout
-	if g.Timeout > 0 && g.Timeout < dialTimeout {
-		dialTimeout = g.Timeout
+	totalBudget := defaultConnectTimeout
+	if g.Timeout > 0 && g.Timeout < totalBudget {
+		totalBudget = g.Timeout
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
-
-	client, st, err := hostclient.DialOneShot(dialCtx, prof, hostclient.ClientOptions{})
+	client, st, err := dialWithTransientRetry(ctx, prof, totalBudget)
 	if err != nil {
 		return nil, reportConnectError(stdio.Stderr, prof, err, secrets)
 	}
 	return &targetConn{client: client, profile: prof, status: st, secrets: secrets}, ExitOK
+}
+
+func isNonRetryableConnectErr(err error) bool {
+	return errors.Is(err, e2e.ErrAuthFailed) ||
+		errors.Is(err, e2e.ErrProtocol) ||
+		errors.Is(err, hostclient.ErrHostOffline) ||
+		errors.Is(err, context.Canceled)
+}
+
+func dialWithTransientRetry(ctx context.Context, prof hostclient.HostProfile, totalBudget time.Duration) (*hostclient.Client, hostclient.Status, error) {
+	deadline := time.Now().Add(totalBudget)
+	var lastErr error
+	for attempt := range 2 {
+		attemptTimeout := computeDialAttemptTimeout(attempt, deadline)
+		if attemptTimeout <= 0 {
+			break
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		client, st, err := hostclient.DialOneShot(dialCtx, prof, hostclient.ClientOptions{})
+		cancel()
+		if err == nil {
+			return client, st, nil
+		}
+		lastErr = err
+		if !shouldRetryDial(attempt, ctx, err, deadline) {
+			return nil, hostclient.Status{}, err
+		}
+		if err := sleepWithContext(ctx, connectRetryBackoff); err != nil {
+			return nil, hostclient.Status{}, err
+		}
+	}
+	return nil, hostclient.Status{}, lastErr
+}
+
+func computeDialAttemptTimeout(attempt int, deadline time.Time) time.Duration {
+	rem := time.Until(deadline)
+	if attempt == 0 && rem > defaultDialAttemptTimeout {
+		return defaultDialAttemptTimeout
+	}
+	return rem
+}
+
+func shouldRetryDial(attempt int, ctx context.Context, err error, deadline time.Time) bool {
+	if attempt > 0 || ctx.Err() != nil || isNonRetryableConnectErr(err) {
+		return false
+	}
+	return time.Until(deadline) > connectRetryBackoff+time.Second
 }
 
 func reportConnectError(stderr io.Writer, prof hostclient.HostProfile, err error, secrets []string) int {
@@ -239,6 +285,9 @@ func reportRPCError(stderr io.Writer, err error, secrets []string) int {
 			return ExitError
 		case "tea_unavailable":
 			fmt.Fprintf(stderr, "tea-hc: session is not tea-bound (%s); use terminal commands or start 'tea-hc new --kind tea'.\n", scrubSecrets(rpcErr.Message, secrets))
+			return ExitError
+		case "conflict", "tea_rejected", "not_found":
+			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
 			return ExitError
 		}
 	}

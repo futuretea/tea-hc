@@ -71,21 +71,24 @@ func (d *Daemon) rpcTokenCreate(_ context.Context, _ *clientSession, params json
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
 	}
+	now := time.Now()
 	d.stateMu.Lock()
-	if len(d.state.Tokens) >= MaxScopedTokens {
+	active, expiredIDs := PruneExpiredTokens(d.state.Tokens, now)
+	if len(active) >= MaxScopedTokens {
 		d.stateMu.Unlock()
 		return nil, nil, &proto.RPCError{Code: "limit_exceeded", Message: "maximum scoped tokens reached (revoke unused tokens first)"}
 	}
-	tok, err := BuildScopedToken(p, time.Now())
+	tok, err := BuildScopedToken(p, now)
 	if err != nil {
 		d.stateMu.Unlock()
 		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
 	}
-	d.state.Tokens = append(d.state.Tokens, tok)
+	prev := d.state.Tokens
+	d.state.Tokens = append(active, tok)
 	stCopy := d.state
 	stCopy.Tokens = append([]ScopedToken(nil), d.state.Tokens...)
 	if err := SaveState(d.opts.StatePath, stCopy); err != nil {
-		d.state.Tokens = d.state.Tokens[:len(d.state.Tokens)-1]
+		d.state.Tokens = prev
 		d.stateMu.Unlock()
 		return nil, nil, &proto.RPCError{Code: "state_error", Message: err.Error()}
 	}
@@ -94,9 +97,13 @@ func (d *Daemon) rpcTokenCreate(_ context.Context, _ *clientSession, params json
 	if err := d.syncRelayRooms(); err != nil {
 		d.log.Warn("sync relay rooms after token.create failed", "err", err)
 	}
+	for _, id := range expiredIDs {
+		d.revokeTokenSessions(id)
+	}
+	d.scheduleNextTokenExpiry()
 	uri := formatTokenPairingURI(stCopy, tok)
 	return proto.TokenCreateResult{
-		Token:      tok.Summary(time.Now()),
+		Token:      tok.Summary(now),
 		PairingURI: uri,
 	}, nil, nil
 }
@@ -122,6 +129,7 @@ func formatTokenPairingURI(st State, tok ScopedToken) string {
 
 func (d *Daemon) rpcTokenList(_ context.Context, _ *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
 	now := time.Now()
+	d.reapExpiredTokens(now)
 	d.stateMu.RLock()
 	tokens := append([]ScopedToken(nil), d.state.Tokens...)
 	d.stateMu.RUnlock()
@@ -166,7 +174,76 @@ func (d *Daemon) rpcTokenRevoke(_ context.Context, _ *clientSession, params json
 
 	_ = d.syncRelayRooms()
 	d.revokeTokenSessions(id)
+	d.scheduleNextTokenExpiry()
 	return map[string]any{"ok": true, "tokenId": id}, nil, nil
+}
+
+func (d *Daemon) reapExpiredTokens(now time.Time) {
+	d.stateMu.Lock()
+	active, expiredIDs := PruneExpiredTokens(d.state.Tokens, now)
+	if len(expiredIDs) == 0 {
+		d.stateMu.Unlock()
+		d.scheduleNextTokenExpiry()
+		return
+	}
+	prev := d.state.Tokens
+	d.state.Tokens = active
+	stCopy := d.state
+	stCopy.Tokens = append([]ScopedToken(nil), active...)
+	if err := SaveState(d.opts.StatePath, stCopy); err != nil {
+		d.state.Tokens = prev
+		d.stateMu.Unlock()
+		d.log.Warn("persist state after reaping expired tokens failed", "err", err)
+		return
+	}
+	d.stateMu.Unlock()
+
+	if err := d.syncRelayRooms(); err != nil {
+		d.log.Warn("sync relay rooms after reaping expired tokens failed", "err", err)
+	}
+	for _, id := range expiredIDs {
+		d.revokeTokenSessions(id)
+	}
+	d.scheduleNextTokenExpiry()
+}
+
+func (d *Daemon) earliestTokenExpiry() (time.Time, bool) {
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
+	var earliest time.Time
+	for _, tok := range d.state.Tokens {
+		if strings.TrimSpace(tok.ExpiresAt) == "" {
+			continue
+		}
+		exp, err := time.Parse(time.RFC3339, tok.ExpiresAt)
+		if err != nil {
+			return time.Unix(1, 0), true
+		}
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
+func (d *Daemon) scheduleNextTokenExpiry() {
+	earliest, ok := d.earliestTokenExpiry()
+	d.relayMu.Lock()
+	defer d.relayMu.Unlock()
+	if d.expiryTimer != nil {
+		d.expiryTimer.Stop()
+		d.expiryTimer = nil
+	}
+	if !ok || d.closing {
+		return
+	}
+	delay := time.Until(earliest)
+	if delay < 20*time.Millisecond {
+		delay = 20 * time.Millisecond
+	}
+	d.expiryTimer = time.AfterFunc(delay, func() {
+		d.reapExpiredTokens(time.Now())
+	})
 }
 
 type relayCredSpec struct {
@@ -208,6 +285,10 @@ func (d *Daemon) syncRelayRooms() error {
 func (d *Daemon) closeRelayRooms() {
 	d.relayMu.Lock()
 	d.closing = true
+	if d.expiryTimer != nil {
+		d.expiryTimer.Stop()
+		d.expiryTimer = nil
+	}
 	for id, room := range d.relayRooms {
 		room.cancel()
 		delete(d.relayRooms, id)

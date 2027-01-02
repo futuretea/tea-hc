@@ -146,6 +146,7 @@ type Daemon struct {
 	relayMu     sync.Mutex
 	closing     bool
 	relayRooms  map[string]*relayRoom
+	expiryTimer *time.Timer
 	hcOnline    atomic.Bool
 	eventSeq    atomic.Uint64
 	nextClient  atomic.Uint64
@@ -156,6 +157,10 @@ type Daemon struct {
 
 	ownerMu        sync.RWMutex
 	createdByToken map[string]string
+
+	interactMu       sync.Mutex
+	interactInFlight map[string]struct{}
+	interactWaiters  map[string][]chan string
 
 	clientsMu sync.RWMutex
 	clients   map[string]*clientSession
@@ -226,6 +231,8 @@ func New(opts Options) (*Daemon, error) {
 		relayRooms:       make(map[string]*relayRoom),
 		terminals:        make(map[string]hcclient.Terminal),
 		createdByToken:   make(map[string]string),
+		interactInFlight: make(map[string]struct{}),
+		interactWaiters:  make(map[string][]chan string),
 		clients:          make(map[string]*clientSession),
 	}
 	d.bridge = teabridge.NewServer(teabridge.Options{
@@ -247,19 +254,25 @@ func (d *Daemon) Start(parent context.Context) error {
 		_ = d.Close()
 		return err
 	}
+	d.stateMu.Lock()
 	d.state.LocalURL = d.localURL
 	d.state.RelayURL = strings.TrimSpace(d.opts.RelayURL)
 	d.state.LANURL = d.lanURL
-	if err := SaveState(d.opts.StatePath, d.state); err != nil {
+	d.state.Tokens, _ = PruneExpiredTokens(d.state.Tokens, time.Now())
+	stCopy := d.state
+	stCopy.Tokens = append([]ScopedToken(nil), d.state.Tokens...)
+	d.stateMu.Unlock()
+	if err := SaveState(d.opts.StatePath, stCopy); err != nil {
 		_ = d.Close()
 		return err
 	}
+	d.scheduleNextTokenExpiry()
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		d.runHCWatchLoop()
 	}()
-	if d.state.RelayURL != "" {
+	if stCopy.RelayURL != "" {
 		if err := d.syncRelayRooms(); err != nil {
 			_ = d.Close()
 			return err
@@ -394,51 +407,5 @@ func (d *Daemon) handleHCSubscribeError() {
 	case <-d.ctx.Done():
 		timer.Stop()
 	case <-timer.C:
-	}
-}
-
-func (d *Daemon) replaceTerminals(terms []hcclient.Terminal) {
-	d.projMu.Lock()
-	d.terminals = make(map[string]hcclient.Terminal, len(terms))
-	for _, t := range terms {
-		d.terminals[t.Address] = t
-	}
-	d.projMu.Unlock()
-	d.pruneSessionOwners(terms)
-}
-
-func (d *Daemon) applyHCEvent(ev hcclient.EventNotification) {
-	switch ev.Kind {
-	case "missed":
-		d.replaceTerminals(ev.Terminals)
-		d.broadcastSessionsSnapshot()
-	case "removed":
-		if ev.Terminal == nil {
-			return
-		}
-		addr := ev.Terminal.Address
-		d.projMu.Lock()
-		prev := d.terminals[addr]
-		delete(d.terminals, addr)
-		d.projMu.Unlock()
-		key := "hc:" + addr
-		d.clearSessionOwner(key)
-		removedCwd := prev.Cwd
-		if strings.TrimSpace(removedCwd) == "" {
-			removedCwd = ev.Terminal.Cwd
-		}
-		if _, hasTea := d.bridge.Get(key); !hasTea {
-			d.broadcastScopedEvent("session.removed", removedCwd, map[string]any{"sessionId": key})
-		} else {
-			d.broadcastUpsert(key)
-		}
-	default:
-		if ev.Terminal == nil {
-			return
-		}
-		d.projMu.Lock()
-		d.terminals[ev.Terminal.Address] = *ev.Terminal
-		d.projMu.Unlock()
-		d.broadcastUpsert("hc:" + ev.Terminal.Address)
 	}
 }

@@ -111,7 +111,7 @@ func TestMCPStdioServerLifecycleAndTools(t *testing.T) {
 	if !strings.Contains(lines[0], `"protocolVersion":"2024-11-05"`) {
 		t.Fatalf("unexpected initialize response: %s", lines[0])
 	}
-	if !strings.Contains(lines[1], `"file_read"`) || strings.Contains(lines[1], `"interaction_approve"`) {
+	if !strings.Contains(lines[1], `"file_read"`) || !strings.Contains(lines[1], `"ask"`) || strings.Contains(lines[1], `"interaction_approve"`) {
 		t.Fatalf("unexpected tools/list response: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], `"role\":\"admin\"`) {

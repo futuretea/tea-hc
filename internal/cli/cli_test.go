@@ -297,15 +297,38 @@ func TestCLITeaSendWaitPendingInteractionAndRespondGuardrail(t *testing.T) {
 	go func() {
 		sc := bufio.NewScanner(teaConn)
 		for sc.Scan() {
-			var cmd map[string]any
+			var cmd struct {
+				ID        string          `json:"id"`
+				Type      string          `json:"type"`
+				RequestID string          `json:"requestId"`
+				Response  json.RawMessage `json:"response"`
+			}
 			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
 				continue
 			}
-			res, _ := json.Marshal(map[string]any{"type": "cmd_result", "id": cmd["id"], "ok": true})
-			_, _ = teaConn.Write(append(res, '\n'))
-			if cmd["type"] == "prompt" {
+			switch cmd.Type {
+			case "prompt":
+				res, _ := json.Marshal(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				_, _ = teaConn.Write(append(res, '\n'))
 				time.Sleep(30 * time.Millisecond)
 				_, _ = teaConn.Write([]byte(`{"type":"interaction_open","request":{"kind":"confirm","requestId":"req-42","title":"Confirm","message":"Run deploy?"}}` + "\n"))
+			case "interaction_respond":
+				var body struct {
+					Kind string `json:"kind"`
+				}
+				_ = json.Unmarshal(cmd.Response, &body)
+				if (cmd.RequestID == "req-42" && body.Kind == "approved") || (cmd.RequestID == "req-43" && body.Kind == "denied") {
+					closed, _ := json.Marshal(map[string]any{"type": "interaction_closed", "requestId": cmd.RequestID, "reason": "resolved_by_external"})
+					_, _ = teaConn.Write(append(closed, '\n'))
+					if cmd.RequestID == "req-42" {
+						_, _ = teaConn.Write([]byte(`{"type":"interaction_open","request":{"kind":"confirm","requestId":"req-43","title":"Confirm 2","message":"Delete?"}}` + "\n"))
+					}
+				}
+				res, _ := json.Marshal(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				_, _ = teaConn.Write(append(res, '\n'))
+			default:
+				res, _ := json.Marshal(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+				_, _ = teaConn.Write(append(res, '\n'))
 			}
 		}
 	}()
@@ -327,12 +350,12 @@ func TestCLITeaSendWaitPendingInteractionAndRespondGuardrail(t *testing.T) {
 	if code, _, _ := runCLI([]string{"respond", "hc:t7", "req-42", "--approve"}, ioCfg); code != cli.ExitUsage {
 		t.Fatalf("expected ExitUsage for --approve without --allow-approve, got %d", code)
 	}
-	// Approve with --allow-approve succeeds.
-	if code, _, errStr := runCLI([]string{"respond", "hc:t7", "req-42", "--approve", "--allow-approve", "--json"}, ioCfg); code != 0 {
-		t.Fatalf("respond --approve --allow-approve failed: code=%d err=%q", code, errStr)
+	// Approve with --allow-approve sends {"kind":"approved"} and verifies resolved_by_external.
+	if code, out, errStr := runCLI([]string{"respond", "hc:t7", "req-42", "--approve", "--allow-approve", "--json"}, ioCfg); code != 0 || !strings.Contains(out, `"resolved_by_external"`) {
+		t.Fatalf("respond --approve --allow-approve failed: code=%d out=%q err=%q", code, out, errStr)
 	}
-	// Deny works without --allow-approve.
-	if code, _, errStr := runCLI([]string{"respond", "hc:t7", "req-42", "--deny"}, ioCfg); code != 0 {
+	// Deny on req-43 sends {"kind":"denied"} and verifies resolved_by_external without --allow-approve.
+	if code, _, errStr := runCLI([]string{"respond", "hc:t7", "req-43", "--deny"}, ioCfg); code != 0 {
 		t.Fatalf("respond --deny failed: code=%d err=%q", code, errStr)
 	}
 }
@@ -446,5 +469,116 @@ func TestCLITokenAndCopyRoundTrip(t *testing.T) {
 	}
 	if code, _, _ := runCLI([]string{"cp", fifoSrc, ":" + filepath.Join(workDir, "from-fifo.txt")}, ioCfg); code != cli.ExitUsage {
 		t.Fatalf("expected ExitUsage for FIFO upload, got %d", code)
+	}
+}
+
+func TestCLIAgentDXPromptHostUpsertAndAsk(t *testing.T) {
+	// 1. host add <name> must upsert in-place (idempotent) instead of duplicating profiles.
+	profilesPath := filepath.Join(t.TempDir(), "hosts.json")
+	code1, _ := e2e.GenerateConnectCode()
+	code2, _ := e2e.GenerateConnectCode()
+	uri1, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: "wss://relay1.example.com", ConnectCode: code1})
+	uri2, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: "wss://relay2.example.com", ConnectCode: code2})
+
+	add1 := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: filepath.Join(t.TempDir(), "none.json"), Stdin: strings.NewReader(uri1)}
+	c, id1, errStr := runCLI([]string{"host", "add", "main", "--uri-stdin"}, add1)
+	if c != 0 {
+		t.Fatalf("host add 1 failed: code=%d err=%q", c, errStr)
+	}
+	add2 := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: filepath.Join(t.TempDir(), "none.json"), Stdin: strings.NewReader(uri2)}
+	c, id2, errStr := runCLI([]string{"host", "add", "MAIN", "--uri-stdin"}, add2)
+	if c != 0 || strings.TrimSpace(id1) != strings.TrimSpace(id2) {
+		t.Fatalf("expected idempotent upsert preserving ID, got id1=%q id2=%q code=%d err=%q", id1, id2, c, errStr)
+	}
+	_, hostsOut, _ := runCLI([]string{"hosts", "--json"}, add2)
+	if strings.Contains(hostsOut, "relay1.example.com") || !strings.Contains(hostsOut, "relay2.example.com") {
+		t.Fatalf("expected updated relay2 URL only, got %s", hostsOut)
+	}
+
+	// 2. token create --prompt fails closed without relayUrl, succeeds with relayUrl.
+	stateDir := t.TempDir()
+	offlineState := filepath.Join(stateDir, "daemon.json")
+	st, err := daemon.LoadOrCreateState(offlineState)
+	if err != nil {
+		t.Fatalf("LoadOrCreateState: %v", err)
+	}
+	ioNoRelay := cli.IO{DaemonStatePath: offlineState, ProfilesPath: profilesPath}
+	if c, _, _ := runCLI([]string{"token", "create", "--label", "cg", "--prompt"}, ioNoRelay); c == 0 {
+		t.Fatalf("expected --prompt without relayUrl to fail")
+	}
+	st.RelayURL = "wss://relay.example.com"
+	if err := daemon.SaveState(offlineState, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	workDir := t.TempDir()
+	c, promptOut, errStr := runCLI([]string{"token", "create", "--label", "cg", "--root", workDir, "--ttl", "1h", "--prompt"}, ioNoRelay)
+	if c != 0 || !strings.Contains(promptOut, "tea-hc host add main --uri-stdin") || !strings.Contains(promptOut, "tea-hc --skill") || !strings.Contains(promptOut, "tea-hc ask") {
+		t.Fatalf("token create --prompt mismatch: code=%d out=%q err=%q", c, promptOut, errStr)
+	}
+
+	// 3. tea-hc ask: single connection create -> wait teaBound -> prompt -> chat.settled -> auto-kill (and --keep / interaction.open retention).
+	hc := &cliTestHC{
+		terms: []hcclient.Terminal{{Address: "t7", Title: "tea", Cwd: workDir, Cols: 80, Rows: 24}},
+	}
+	d, statePath := startTestDaemon(t, hc)
+	ioCfg := cli.IO{DaemonStatePath: statePath, ProfilesPath: profilesPath}
+
+	teaConn, err := net.Dial("unix", d.BridgeSocketPath())
+	if err != nil {
+		t.Fatalf("dial bridge.sock: %v", err)
+	}
+	defer teaConn.Close()
+	_, _ = teaConn.Write([]byte(`{"type":"hello","protocol":1,"hcTerminalId":"t7","pid":99,"cwd":"` + workDir + `","sessionId":"s-ask","leafId":"l1"}` + "\n"))
+
+	go func() {
+		sc := bufio.NewScanner(teaConn)
+		for sc.Scan() {
+			var cmd struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			res, _ := json.Marshal(map[string]any{"type": "cmd_result", "id": cmd.ID, "ok": true})
+			_, _ = teaConn.Write(append(res, '\n'))
+			if cmd.Type == "prompt" {
+				time.Sleep(25 * time.Millisecond)
+				if strings.Contains(cmd.Text, "NEED_APPROVAL") {
+					_, _ = teaConn.Write([]byte(`{"type":"interaction_open","request":{"kind":"confirm","requestId":"req-ask","title":"Approve","message":"ok?"}}` + "\n"))
+				} else if strings.Contains(cmd.Text, "FAIL_TURN") {
+					_, _ = teaConn.Write([]byte(`{"type":"turn_settled","leafId":"l2","aborted":true,"hasAssistantReply":false,"error":"model quota exceeded"}` + "\n"))
+				} else {
+					_, _ = teaConn.Write([]byte(`{"type":"turn_settled","leafId":"l2","text":"ASK_REPLY_OK"}` + "\n"))
+				}
+			}
+		}
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	// Reusing --session hc:t7 returns reply text cleanly without killing.
+	c, out, errStr := runCLI([]string{"ask", "--session", "hc:t7", "say hi"}, ioCfg)
+	if c != 0 || strings.TrimSpace(out) != "ASK_REPLY_OK" {
+		t.Fatalf("ask --session failed: code=%d out=%q err=%q", c, out, errStr)
+	}
+	// JSON mode returns structured settled JSON.
+	c, out, errStr = runCLI([]string{"ask", "--session", "hc:t7", "--json", "say hi"}, ioCfg)
+	if c != 0 || !strings.Contains(out, `"reply":"ASK_REPLY_OK"`) || !strings.Contains(out, `"kept":true`) {
+		t.Fatalf("ask --json failed: code=%d out=%q err=%q", c, out, errStr)
+	}
+	// Failed/aborted turn MUST return non-zero ExitError in BOTH plain and --json modes without leaking stale reply!
+	c, out, errStr = runCLI([]string{"ask", "--session", "hc:t7", "--json", "FAIL_TURN"}, ioCfg)
+	if c != cli.ExitError || !strings.Contains(out, `"model quota exceeded"`) || strings.Contains(out, "ASK_REPLY_OK") {
+		t.Fatalf("expected ExitError on failed turn without stale reply: code=%d out=%q err=%q", c, out, errStr)
+	}
+	// Pending interaction returns exit code 4 (ExitPendingOrTimeout).
+	c, out, _ = runCLI([]string{"ask", "--session", "hc:t7", "--json", "NEED_APPROVAL"}, ioCfg)
+	if c != cli.ExitPendingOrTimeout || !strings.Contains(out, `"pending_interaction"`) || !strings.Contains(out, `"req-ask"`) {
+		t.Fatalf("ask pending interaction mismatch: code=%d out=%q", c, out)
+	}
+	// Conflicting flags (--session + --cwd) fail with ExitUsage.
+	if c, _, _ := runCLI([]string{"ask", "--session", "hc:t7", "--cwd", workDir, "hi"}, ioCfg); c != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for --session + --cwd, got %d", c)
 	}
 }

@@ -307,19 +307,6 @@ func (d *Daemon) rpcSessionSetThinking(ctx context.Context, _ *clientSession, pa
 	return res, nil, err
 }
 
-func (d *Daemon) rpcInteractionRespond(ctx context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
-	var p proto.InteractionRespondParams
-	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.RequestID == "" || len(p.Response) == 0 {
-		return nil, nil, &proto.RPCError{Code: "invalid_params", Message: "sessionId, requestId, response required"}
-	}
-	res, err := d.forwardTeaCommand(ctx, p.SessionID, map[string]any{
-		"type":      "interaction_respond",
-		"requestId": p.RequestID,
-		"response":  p.Response,
-	})
-	return res, nil, err
-}
-
 func (d *Daemon) rpcTerminalAttach(_ context.Context, cs *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
 	var p proto.TerminalAttachParams
 	if err := json.Unmarshal(params, &p); err != nil || !strings.HasPrefix(p.SessionID, "hc:") {

@@ -37,15 +37,34 @@ type ScopedToken struct {
 	ExpiresAt    string   `json:"expiresAt,omitempty"`
 }
 
+// IsExpired reports whether this token has passed its ExpiresAt (fail-closed on malformed ExpiresAt).
+func (t ScopedToken) IsExpired(now time.Time) bool {
+	if strings.TrimSpace(t.ExpiresAt) == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, t.ExpiresAt)
+	return err != nil || !now.Before(exp)
+}
+
+// PruneExpiredTokens splits tokens into active tokens and IDs of expired tokens.
+func PruneExpiredTokens(tokens []ScopedToken, now time.Time) ([]ScopedToken, []string) {
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	active := make([]ScopedToken, 0, len(tokens))
+	var expiredIDs []string
+	for _, t := range tokens {
+		if t.IsExpired(now) {
+			expiredIDs = append(expiredIDs, t.ID)
+			continue
+		}
+		active = append(active, t)
+	}
+	return active, expiredIDs
+}
+
 // Summary returns the redacted public projection of a ScopedToken (no connectCode).
 func (t ScopedToken) Summary(now time.Time) proto.TokenSummary {
-	expired := false
-	if strings.TrimSpace(t.ExpiresAt) != "" {
-		exp, err := time.Parse(time.RFC3339, t.ExpiresAt)
-		if err != nil || !now.Before(exp) {
-			expired = true
-		}
-	}
 	return proto.TokenSummary{
 		ID:           t.ID,
 		Label:        t.Label,
@@ -55,7 +74,7 @@ func (t ScopedToken) Summary(now time.Time) proto.TokenSummary {
 		AllowApprove: t.AllowApprove,
 		CreatedAt:    t.CreatedAt,
 		ExpiresAt:    t.ExpiresAt,
-		Expired:      expired,
+		Expired:      t.IsExpired(now),
 	}
 }
 
@@ -331,20 +350,22 @@ func newScopedTokenRecord(label, role string, roots []string, p proto.TokenCreat
 	return tok, nil
 }
 
-// AddScopedTokenToState validates and persists a new ScopedToken to daemon.json.
+// AddScopedTokenToState prunes expired tokens, validates quota/params, and persists a new ScopedToken to daemon.json.
 func AddScopedTokenToState(path string, p proto.TokenCreateParams) (ScopedToken, State, error) {
 	st, err := LoadOrCreateState(path)
 	if err != nil {
 		return ScopedToken{}, State{}, err
 	}
-	if len(st.Tokens) >= MaxScopedTokens {
+	now := time.Now()
+	active, _ := PruneExpiredTokens(st.Tokens, now)
+	if len(active) >= MaxScopedTokens {
 		return ScopedToken{}, State{}, errors.New("maximum scoped tokens reached (revoke unused tokens first)")
 	}
-	tok, err := BuildScopedToken(p, time.Now())
+	tok, err := BuildScopedToken(p, now)
 	if err != nil {
 		return ScopedToken{}, State{}, err
 	}
-	st.Tokens = append(st.Tokens, tok)
+	st.Tokens = append(active, tok)
 	if err := SaveState(path, st); err != nil {
 		return ScopedToken{}, State{}, err
 	}

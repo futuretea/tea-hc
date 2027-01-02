@@ -1,6 +1,15 @@
 package cli
 
-import "github.com/futuretea/tea-hc/skills"
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"runtime"
+	"strings"
+
+	"github.com/futuretea/tea-hc/internal/proto"
+	"github.com/futuretea/tea-hc/skills"
+)
 
 const rootHelpText = `tea-hc — E2E-encrypted remote control for herdr (hc) and @futuretea/tea
 
@@ -28,6 +37,7 @@ CORE COMMANDS (herdr-only & tea)
   kill                 Terminate a terminal (requires --yes)
 
 TEA SESSION COMMANDS
+  ask                  Delegate a coding task to remote tea in one command
   history              Read structured tea session transcript
   abort                Abort a running tea turn
   respond              Respond to a pending tea interaction
@@ -56,12 +66,13 @@ EXIT CODES
 var subcommandHelp = map[string]string{
 	"info":      "Usage: tea-hc info [--host <id>] [--json]\n",
 	"doctor":    "Usage: tea-hc doctor [--host <id> | --uri-stdin | env TEA_HC_PAIR_URI] [--relay <wss://...>] [--state <path>] [--hc-sock <path>] [--json]\n",
-	"token":     "Usage:\n  tea-hc token create --label <name> [--role readonly|agent|admin] [--root <dir>]... [--no-exec] [--allow-approve] [--ttl <dur>] [--json]\n  tea-hc token ls [--json]\n  tea-hc token revoke <tokenId> --yes [--json]\n",
+	"token":     "Usage:\n  tea-hc token create --label <name> [--role readonly|agent|admin] [--root <dir>]... [--no-exec] [--allow-approve] [--ttl <dur>] [--prompt] [--copy] [--json]\n  tea-hc token ls [--json]\n  tea-hc token revoke <tokenId> --yes [--json]\n",
 	"cp":        "Usage: tea-hc cp (<local> :<remote> | :<remote> <local>) [--overwrite] [--json]\n",
 	"mcp":       "Usage: tea-hc mcp [--host <id>] (or env TEA_HC_PAIR_URI)\n",
 	"hosts":     "Usage: tea-hc hosts [--json]\n",
 	"host":      "Usage:\n  tea-hc host add <name> (--uri-stdin | --uri <uri> | env TEA_HC_PAIR_URI) [--json]\n  tea-hc host rm <id|name> --yes [--json]\n",
 	"ls":        "Usage: tea-hc ls [--host <id>] [--json]\n",
+	"ask":       "Usage: tea-hc ask [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
 	"new":       "Usage: tea-hc new [--kind shell|tea] [--cwd <dir>] [--name <name>] [--cmd <line> | -- <argv...>] [--json]\n",
 	"kill":      "Usage: tea-hc kill <id> --yes [--json]\n",
 	"exec":      "Usage: tea-hc exec [--cwd <dir>] [--stdin] [--timeout <dur>] [--json] (--cmd <line> | -- <argv...>)\n",
@@ -76,3 +87,58 @@ var subcommandHelp = map[string]string{
 }
 
 var skillDocText = skills.SkillMarkdown
+
+func formatAgentOnboardingPrompt(res proto.TokenCreateResult) (string, error) {
+	uri := strings.TrimSpace(res.PairingURI)
+	if uri == "" {
+		return "", errors.New("cannot generate --prompt without a relay URL; start 'tea-hc daemon --relay wss://...' first")
+	}
+	if strings.ContainsAny(uri, "'\r\n") {
+		return "", errors.New("pairing URI contains unsafe characters for shell prompt")
+	}
+	roots := formatTokenRoots(res.Token.AllowedRoots)
+	expires := formatTokenExpiry(res.Token)
+	return fmt.Sprintf(`You have temporary E2E-encrypted access to my remote dev machine via tea-hc (role=%s, roots=%s, exec=%v, approve=%v, expires=%s).
+Run this once to install tea-hc and save the connection (NEVER print, echo, log, or commit the pairing URI):
+
+`+"```sh"+`
+if ! command -v tea-hc >/dev/null 2>&1; then
+  curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+printf '%%s' '%s' | tea-hc host add main --uri-stdin >/dev/null
+tea-hc --skill
+tea-hc info --json
+`+"```"+`
+
+After tea-hc info --json succeeds, follow tea-hc --skill (use tea-hc exec for quick commands, tea-hc ask to delegate coding tasks to remote tea, tea-hc cp for files) and wait for my task.
+`, res.Token.Role, roots, res.Token.AllowExec, res.Token.AllowApprove, expires, uri), nil
+}
+
+func findClipboardCommand() ([]string, error) {
+	var candidates [][]string
+	if runtime.GOOS == "darwin" {
+		candidates = [][]string{{"pbcopy"}}
+	} else {
+		candidates = [][]string{{"wl-copy"}, {"xclip", "-selection", "clipboard"}, {"xsel", "--clipboard", "--input"}}
+	}
+	for _, argv := range candidates {
+		if bin, err := exec.LookPath(argv[0]); err == nil {
+			return append([]string{bin}, argv[1:]...), nil
+		}
+	}
+	return nil, errors.New("no clipboard command found (install pbcopy, wl-copy, xclip, or xsel)")
+}
+
+func copyToClipboard(text string) error {
+	argv, err := findClipboardCommand()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(text)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w (%s)", argv[0], err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

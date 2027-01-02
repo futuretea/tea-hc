@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -93,16 +94,22 @@ func connectLocalAdminIfRunning(ctx context.Context, statePath string) (*hostcli
 	return c, true
 }
 
+type tokenCreateOutOpts struct {
+	statePath string
+	prompt    bool
+	copyClip  bool
+}
+
 func cmdTokenCreate(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if hasHelpFlag(args) {
 		fmt.Fprint(stdio.Stdout, subcommandHelp["token"])
 		return ExitOK
 	}
-	params, statePath, code := parseTokenCreateArgs(&g, args, stdio)
+	params, outOpts, code := parseTokenCreateArgs(&g, args, stdio)
 	if code != ExitOK {
 		return code
 	}
-	client, secrets, online, code := connectTokenAdmin(ctx, g, statePath, stdio)
+	client, secrets, online, code := connectTokenAdmin(ctx, g, outOpts.statePath, stdio)
 	if code != ExitOK {
 		return code
 	}
@@ -119,9 +126,9 @@ func cmdTokenCreate(ctx context.Context, g globalOpts, args []string, stdio IO) 
 			fmt.Fprintf(stdio.Stderr, "tea-hc token create: invalid response: %v\n", err)
 			return ExitError
 		}
-		return emitTokenCreateResult(g, res, false, stdio)
+		return emitTokenCreateResult(g, res, outOpts, false, stdio)
 	}
-	tok, st, err := daemon.AddScopedTokenToState(statePath, params)
+	tok, st, err := daemon.AddScopedTokenToState(outOpts.statePath, params)
 	if err != nil {
 		fmt.Fprintf(stdio.Stderr, "tea-hc token create: %v\n", err)
 		return ExitError
@@ -130,16 +137,18 @@ func cmdTokenCreate(ctx context.Context, g globalOpts, args []string, stdio IO) 
 	return emitTokenCreateResult(g, proto.TokenCreateResult{
 		Token:      tok.Summary(time.Now()),
 		PairingURI: uri,
-	}, true, stdio)
+	}, outOpts, true, stdio)
 }
 
-func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCreateParams, string, int) {
+func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCreateParams, tokenCreateOutOpts, int) {
 	fs := newSubFlagSet("token create", g, stdio.Stderr)
 	label := fs.String("label", "", "human label for token (e.g. chatgpt)")
 	role := fs.String("role", daemon.RoleAgent, "role: readonly, agent, or admin")
 	noExec := fs.Bool("no-exec", false, "disable host.exec for agent role")
 	allowApprove := fs.Bool("allow-approve", false, "permit interaction.respond for agent role")
 	ttlStr := fs.String("ttl", "", "optional expiry duration (e.g. 24h, 168h)")
+	prompt := fs.Bool("prompt", false, "emit self-contained onboarding prompt ready to paste into an AI Agent")
+	copyClip := fs.Bool("copy", false, "copy pairing URI (or --prompt text) to system clipboard without printing secret")
 	statePath := fs.String("state", stdio.DaemonStatePath, "local daemon.json state path")
 	var roots stringSliceFlag
 	fs.Var(&roots, "root", "allowed root directory (repeatable)")
@@ -148,24 +157,25 @@ func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCr
 		if err == nil {
 			fmt.Fprintf(stdio.Stderr, "tea-hc token create: unexpected argument %q\n", pos[0])
 		}
-		return proto.TokenCreateParams{}, "", ExitUsage
+		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
 	}
 	if hasExplicitRemoteTarget(*g) && flagWasSet(fs, "state") {
 		fmt.Fprintln(stdio.Stderr, "tea-hc token create: --state cannot be combined with --host, --uri, or --uri-stdin")
-		return proto.TokenCreateParams{}, "", ExitUsage
+		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
 	}
 	if strings.TrimSpace(*label) == "" {
 		fmt.Fprintln(stdio.Stderr, "tea-hc token create: --label required (e.g. tea-hc token create --label chatgpt --role agent)")
-		return proto.TokenCreateParams{}, "", ExitUsage
+		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitUsage
 	}
-	var ttlSec int64
-	if strings.TrimSpace(*ttlStr) != "" {
-		d, derr := time.ParseDuration(strings.TrimSpace(*ttlStr))
-		if derr != nil || d <= 0 {
-			fmt.Fprintf(stdio.Stderr, "tea-hc token create: invalid --ttl %q\n", *ttlStr)
-			return proto.TokenCreateParams{}, "", ExitUsage
+	ttlSec, code := parseOptionalTTL(*ttlStr, stdio.Stderr)
+	if code != ExitOK {
+		return proto.TokenCreateParams{}, tokenCreateOutOpts{}, code
+	}
+	if *copyClip {
+		if _, err := findClipboardCommand(); err != nil {
+			fmt.Fprintf(stdio.Stderr, "tea-hc token create: %v\n", err)
+			return proto.TokenCreateParams{}, tokenCreateOutOpts{}, ExitError
 		}
-		ttlSec = int64(d.Seconds())
 	}
 	return proto.TokenCreateParams{
 		Label:        strings.TrimSpace(*label),
@@ -174,25 +184,82 @@ func parseTokenCreateArgs(g *globalOpts, args []string, stdio IO) (proto.TokenCr
 		AllowExec:    !*noExec,
 		AllowApprove: *allowApprove,
 		TTLSeconds:   ttlSec,
-	}, *statePath, ExitOK
+	}, tokenCreateOutOpts{statePath: *statePath, prompt: *prompt, copyClip: *copyClip}, ExitOK
 }
 
-func emitTokenCreateResult(g globalOpts, res proto.TokenCreateResult, offline bool, stdio IO) int {
+func parseOptionalTTL(raw string, stderr io.Writer) (int64, int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, ExitOK
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d <= 0 {
+		fmt.Fprintf(stderr, "tea-hc token create: invalid --ttl %q\n", raw)
+		return 0, ExitUsage
+	}
+	return int64(d.Seconds()), ExitOK
+}
+
+func emitTokenCreateResult(g globalOpts, res proto.TokenCreateResult, opts tokenCreateOutOpts, offline bool, stdio IO) int {
+	var promptText string
+	if opts.prompt {
+		var err error
+		promptText, err = formatAgentOnboardingPrompt(res)
+		if err != nil {
+			fmt.Fprintf(stdio.Stderr, "tea-hc token create: %v (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", err, res.Token.ID, res.Token.ID)
+			return ExitError
+		}
+	}
+	if opts.copyClip {
+		return emitTokenClipboardResult(g, res, promptText, opts.prompt, stdio)
+	}
 	if g.JSON {
-		return writeJSON(stdio.Stdout, res)
+		out := map[string]any{"token": res.Token, "pairingUri": res.PairingURI}
+		if promptText != "" {
+			out["prompt"] = promptText
+		}
+		return writeJSON(stdio.Stdout, out)
 	}
-	if res.PairingURI != "" {
-		fmt.Fprintln(stdio.Stdout, res.PairingURI)
-	} else {
-		fmt.Fprintln(stdio.Stdout, res.Token.ID)
-		fmt.Fprintln(stdio.Stderr, "tea-hc: no relay URL recorded yet; start 'tea-hc daemon --relay wss://...' to generate pairing URIs.")
-	}
+	emitTokenPlainStdout(res, promptText, stdio)
 	fmt.Fprintf(stdio.Stderr, "created token %s (label=%s role=%s exec=%v approve=%v)\n",
 		res.Token.ID, res.Token.Label, res.Token.Role, res.Token.AllowExec, res.Token.AllowApprove)
 	if offline {
 		fmt.Fprintln(stdio.Stderr, "daemon not running locally; token saved to daemon.json and will activate on next daemon start.")
 	}
 	return ExitOK
+}
+
+func emitTokenClipboardResult(g globalOpts, res proto.TokenCreateResult, promptText string, isPrompt bool, stdio IO) int {
+	clipPayload, kindLabel := res.PairingURI, "pairing URI"
+	if isPrompt {
+		clipPayload, kindLabel = promptText, "agent onboarding prompt"
+	}
+	if clipPayload == "" {
+		fmt.Fprintf(stdio.Stderr, "tea-hc token create: cannot --copy without a relay pairing URI (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", res.Token.ID, res.Token.ID)
+		return ExitError
+	}
+	if err := copyToClipboard(clipPayload); err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc token create: clipboard copy failed: %v (created token %s; revoke with 'tea-hc token revoke %s --yes')\n", err, res.Token.ID, res.Token.ID)
+		return ExitError
+	}
+	fmt.Fprintf(stdio.Stderr, "copied %s to clipboard for token %s (label=%s role=%s)\n", kindLabel, res.Token.ID, res.Token.Label, res.Token.Role)
+	if g.JSON {
+		return writeJSON(stdio.Stdout, map[string]any{"token": res.Token, "copied": true})
+	}
+	return ExitOK
+}
+
+func emitTokenPlainStdout(res proto.TokenCreateResult, promptText string, stdio IO) {
+	if promptText != "" {
+		fmt.Fprint(stdio.Stdout, promptText)
+		return
+	}
+	if res.PairingURI != "" {
+		fmt.Fprintln(stdio.Stdout, res.PairingURI)
+		return
+	}
+	fmt.Fprintln(stdio.Stdout, res.Token.ID)
+	fmt.Fprintln(stdio.Stderr, "tea-hc: no relay URL recorded yet; start 'tea-hc daemon --relay wss://...' to generate pairing URIs.")
 }
 
 func formatOfflineTokenURI(st daemon.State, tok daemon.ScopedToken) string {
@@ -299,8 +366,9 @@ func fetchTokenSummaries(ctx context.Context, g globalOpts, statePath string, st
 		return nil, ExitError
 	}
 	now := time.Now()
-	out := make([]proto.TokenSummary, 0, len(st.Tokens))
-	for _, t := range st.Tokens {
+	active, _ := daemon.PruneExpiredTokens(st.Tokens, now)
+	out := make([]proto.TokenSummary, 0, len(active))
+	for _, t := range active {
 		out = append(out, t.Summary(now))
 	}
 	return out, ExitOK

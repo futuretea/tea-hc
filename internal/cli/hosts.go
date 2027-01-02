@@ -160,7 +160,18 @@ func saveAddedHost(g globalOpts, name, rawURI string, stdio IO) int {
 		fmt.Fprintf(stdio.Stderr, "tea-hc host add: load hosts.json: %v\n", err)
 		return ExitError
 	}
-	list = append(list, prof)
+	replaced := false
+	for i := range list {
+		if strings.EqualFold(list[i].Name, name) {
+			prof.ID = list[i].ID
+			list[i] = prof
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, prof)
+	}
 	if err := store.Save(list); err != nil {
 		fmt.Fprintf(stdio.Stderr, "tea-hc host add: save hosts.json: %v\n", err)
 		return ExitError

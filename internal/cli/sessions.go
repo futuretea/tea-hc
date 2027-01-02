@@ -8,7 +8,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/futuretea/tea-hc/internal/proto"
-	"github.com/futuretea/tea-hc/internal/transcript"
 )
 
 func normalizeSessionID(raw string) string {
@@ -186,57 +185,6 @@ func cmdKill(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	return ExitOK
 }
 
-func cmdHistory(ctx context.Context, g globalOpts, args []string, stdio IO) int {
-	if hasHelpFlag(args) {
-		fmt.Fprint(stdio.Stdout, subcommandHelp["history"])
-		return ExitOK
-	}
-	fs := newSubFlagSet("history", &g, stdio.Stderr)
-	limit := fs.Int("limit", 30, "maximum entries to fetch")
-	before := fs.String("before", "", "pagination cursor")
-	pos, err := parseFlexFlags(fs, args)
-	if err != nil || len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
-		if err == nil {
-			fmt.Fprintln(stdio.Stderr, "tea-hc history: single session ID required")
-		}
-		return ExitUsage
-	}
-	id := normalizeSessionID(pos[0])
-	tc, code := connectTarget(ctx, stdio, g)
-	if code != ExitOK {
-		return code
-	}
-	defer tc.client.Close()
-
-	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
-	defer cancel()
-	raw, err := tc.client.Request(rctx, "session.history", proto.SessionHistoryParams{
-		SessionID:    id,
-		BeforeCursor: strings.TrimSpace(*before),
-		Limit:        *limit,
-	})
-	if err != nil {
-		return reportRPCError(stdio.Stderr, err, tc.secrets)
-	}
-	return emitHistoryResult(g, raw, stdio)
-}
-
-func emitHistoryResult(g globalOpts, raw json.RawMessage, stdio IO) int {
-	if g.JSON {
-		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
-		return ExitOK
-	}
-	var page transcript.Page
-	if err := json.Unmarshal(raw, &page); err != nil {
-		fmt.Fprintf(stdio.Stderr, "tea-hc history: invalid response: %v\n", err)
-		return ExitError
-	}
-	for _, e := range page.Entries {
-		fmt.Fprintf(stdio.Stdout, "[%s] %s\n", e.Role, strings.TrimSpace(e.Text))
-	}
-	return ExitOK
-}
-
 func cmdAbort(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if hasHelpFlag(args) {
 		fmt.Fprint(stdio.Stdout, subcommandHelp["abort"])
@@ -271,12 +219,32 @@ func cmdAbort(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	return ExitOK
 }
 
+type respondOpts struct {
+	sessionID    string
+	requestID    string
+	approve      bool
+	allowApprove bool
+	option       string
+	deny         bool
+	revise       string
+	cancelAct    bool
+	rawJSON      string
+}
+
+type pendingInteractionSpec struct {
+	RequestID string `json:"requestId"`
+	Kind      string `json:"kind"`
+	Options   []struct {
+		Label string `json:"label"`
+	} `json:"options,omitempty"`
+}
+
 func cmdRespond(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if hasHelpFlag(args) {
 		fmt.Fprint(stdio.Stdout, subcommandHelp["respond"])
 		return ExitOK
 	}
-	id, reqID, payload, code := parseRespondArgs(&g, args, stdio)
+	opts, code := parseRespondArgs(&g, args, stdio)
 	if code != ExitOK {
 		return code
 	}
@@ -286,47 +254,113 @@ func cmdRespond(ctx context.Context, g globalOpts, args []string, stdio IO) int 
 	}
 	defer tc.client.Close()
 
+	spec, code := fetchPendingInteraction(ctx, tc, g, opts.sessionID, opts.requestID, stdio)
+	if code != ExitOK {
+		return code
+	}
+	payload, code, err := buildRespondPayloadForSpec(spec, opts)
+	if err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc respond: %v\n", err)
+		return code
+	}
 	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
 	defer cancel()
 	raw, err := tc.client.Request(rctx, "interaction.respond", proto.InteractionRespondParams{
-		SessionID: id,
-		RequestID: reqID,
+		SessionID: opts.sessionID,
+		RequestID: opts.requestID,
 		Response:  payload,
 	})
 	if err != nil {
 		return reportRPCError(stdio.Stderr, err, tc.secrets)
 	}
+	return verifyAndEmitRespondResult(g, opts, raw, stdio)
+}
+
+func fetchPendingInteraction(ctx context.Context, tc *targetConn, g globalOpts, sessionID, reqID string, stdio IO) (pendingInteractionSpec, int) {
+	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
+	defer cancel()
+	raw, err := tc.client.Request(rctx, "sessions.list", nil)
+	if err != nil {
+		return pendingInteractionSpec{}, reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	var list struct {
+		Sessions []proto.SessionItem `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc respond: invalid sessions.list response: %v\n", err)
+		return pendingInteractionSpec{}, ExitError
+	}
+	for _, s := range list.Sessions {
+		if s.ID != sessionID {
+			continue
+		}
+		for _, item := range s.PendingInteractions {
+			var spec pendingInteractionSpec
+			if json.Unmarshal(item, &spec) == nil && spec.RequestID == reqID {
+				return spec, ExitOK
+			}
+		}
+		fmt.Fprintf(stdio.Stderr, "tea-hc respond: interaction %q is not pending on %s\n", reqID, sessionID)
+		return pendingInteractionSpec{}, ExitError
+	}
+	fmt.Fprintf(stdio.Stderr, "tea-hc respond: session %q not found\n", sessionID)
+	return pendingInteractionSpec{}, ExitError
+}
+
+func verifyAndEmitRespondResult(g globalOpts, opts respondOpts, raw json.RawMessage, stdio IO) int {
+	var res struct {
+		OK       bool   `json:"ok"`
+		Resolved bool   `json:"resolved"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || !res.OK || !res.Resolved {
+		fmt.Fprintf(stdio.Stderr, "tea-hc respond: interaction %s was not confirmed resolved (%s)\n", opts.requestID, strings.TrimSpace(string(raw)))
+		return ExitError
+	}
 	if g.JSON {
 		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
 		return ExitOK
 	}
-	fmt.Fprintf(stdio.Stdout, "responded %s %s\n", id, reqID)
+	fmt.Fprintf(stdio.Stdout, "responded %s %s (%s)\n", opts.sessionID, opts.requestID, res.Reason)
 	return ExitOK
 }
 
-func parseRespondArgs(g *globalOpts, args []string, stdio IO) (string, string, json.RawMessage, int) {
+func parseRespondArgs(g *globalOpts, args []string, stdio IO) (respondOpts, int) {
 	fs := newSubFlagSet("respond", g, stdio.Stderr)
-	approve := fs.Bool("approve", false, "approve pending interaction (requires --allow-approve)")
-	allowApprove := fs.Bool("allow-approve", false, "explicitly permit approving remote actions")
-	option := fs.String("option", "", "optional choice label with --approve")
-	deny := fs.Bool("deny", false, "deny/reject pending interaction")
-	revise := fs.String("revise", "", "request revision with feedback text")
-	cancelAct := fs.Bool("cancel", false, "cancel pending interaction")
-	rawJSON := fs.String("response-json", "", "raw JSON response payload (requires --allow-approve)")
+	var o respondOpts
+	fs.BoolVar(&o.approve, "approve", false, "approve pending interaction (requires --allow-approve)")
+	fs.BoolVar(&o.allowApprove, "allow-approve", false, "explicitly permit approving remote actions")
+	fs.StringVar(&o.option, "option", "", "plan approach option label with --approve")
+	fs.BoolVar(&o.deny, "deny", false, "deny/close pending interaction")
+	fs.StringVar(&o.revise, "revise", "", "request plan revision with feedback text")
+	fs.BoolVar(&o.cancelAct, "cancel", false, "cancel/close pending interaction")
+	fs.StringVar(&o.rawJSON, "response-json", "", "raw JSON response payload (requires --allow-approve)")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil {
-		return "", "", nil, ExitUsage
+		return respondOpts{}, ExitUsage
 	}
 	if len(pos) != 2 {
-		fmt.Fprintln(stdio.Stderr, "tea-hc respond: usage: tea-hc respond <sessionId> <requestId> (--approve --allow-approve | --deny | --revise <text> | --cancel)")
-		return "", "", nil, ExitUsage
+		fmt.Fprintln(stdio.Stderr, "tea-hc respond: usage: tea-hc respond <sessionId> <requestId> (--approve --allow-approve [--option <label>] | --deny | --revise <text> | --cancel)")
+		return respondOpts{}, ExitUsage
 	}
-	payload, code, err := buildRespondPayload(*approve, *allowApprove, *option, *deny, *revise, *cancelAct, *rawJSON)
-	if err != nil {
-		fmt.Fprintf(stdio.Stderr, "tea-hc respond: %v\n", err)
-		return "", "", nil, code
+	o.sessionID = normalizeSessionID(pos[0])
+	o.requestID = strings.TrimSpace(pos[1])
+	o.option = strings.TrimSpace(o.option)
+	o.revise = strings.TrimSpace(o.revise)
+	o.rawJSON = strings.TrimSpace(o.rawJSON)
+	if countSet(o.approve, o.deny, o.revise != "", o.cancelAct, o.rawJSON != "") != 1 {
+		fmt.Fprintln(stdio.Stderr, "tea-hc respond: specify exactly one of --approve, --deny, --revise, --cancel, or --response-json")
+		return respondOpts{}, ExitUsage
 	}
-	return normalizeSessionID(pos[0]), strings.TrimSpace(pos[1]), payload, ExitOK
+	if (o.approve || o.rawJSON != "") && !o.allowApprove {
+		fmt.Fprintln(stdio.Stderr, "tea-hc respond: --approve and --response-json require --allow-approve to confirm remote approval")
+		return respondOpts{}, ExitUsage
+	}
+	if o.option != "" && !o.approve {
+		fmt.Fprintln(stdio.Stderr, "tea-hc respond: --option can only be used with --approve")
+		return respondOpts{}, ExitUsage
+	}
+	return o, ExitOK
 }
 
 func countSet(flags ...bool) int {
@@ -339,39 +373,69 @@ func countSet(flags ...bool) int {
 	return n
 }
 
-func buildRespondPayload(approve, allowApprove bool, option string, deny bool, revise string, cancelAct bool, rawJSON string) (json.RawMessage, int, error) {
-	reviseText := strings.TrimSpace(revise)
-	trimmedJSON := strings.TrimSpace(rawJSON)
-	if countSet(approve, deny, reviseText != "", cancelAct, trimmedJSON != "") != 1 {
-		return nil, ExitUsage, fmt.Errorf("specify exactly one of --approve, --deny, --revise, --cancel, or --response-json")
+func buildRespondPayloadForSpec(spec pendingInteractionSpec, o respondOpts) (json.RawMessage, int, error) {
+	if o.rawJSON != "" {
+		if !json.Valid([]byte(o.rawJSON)) {
+			return nil, ExitUsage, fmt.Errorf("--response-json must be valid JSON")
+		}
+		return json.RawMessage(o.rawJSON), ExitOK, nil
 	}
-	if (approve || trimmedJSON != "") && !allowApprove {
-		return nil, ExitUsage, fmt.Errorf("--approve and --response-json require --allow-approve to confirm remote approval")
+	switch spec.Kind {
+	case "confirm":
+		return buildConfirmPayload(o)
+	case "plan_review":
+		return buildPlanReviewPayload(spec, o)
+	case "question":
+		if o.cancelAct {
+			return json.RawMessage(`{"kind":"cancelled"}`), ExitOK, nil
+		}
+		return nil, ExitUsage, fmt.Errorf("question interaction only supports --cancel or --response-json")
+	default:
+		return nil, ExitError, fmt.Errorf("unsupported pending interaction kind %q", spec.Kind)
 	}
-	return marshalRespondAction(approve, option, deny, reviseText, cancelAct, trimmedJSON)
 }
 
-func marshalRespondAction(approve bool, option string, deny bool, reviseText string, cancelAct bool, trimmedJSON string) (json.RawMessage, int, error) {
-	if approve {
-		obj := map[string]any{"approved": true}
-		if strings.TrimSpace(option) != "" {
-			obj["option"] = strings.TrimSpace(option)
+func buildConfirmPayload(o respondOpts) (json.RawMessage, int, error) {
+	if o.approve {
+		if o.option != "" {
+			return nil, ExitUsage, fmt.Errorf("--option is only supported for plan_review interactions")
 		}
-		b, _ := json.Marshal(obj)
+		return json.RawMessage(`{"kind":"approved"}`), ExitOK, nil
+	}
+	if o.deny {
+		return json.RawMessage(`{"kind":"denied"}`), ExitOK, nil
+	}
+	return nil, ExitUsage, fmt.Errorf("confirm interaction only supports --approve or --deny")
+}
+
+func buildPlanReviewPayload(spec pendingInteractionSpec, o respondOpts) (json.RawMessage, int, error) {
+	if o.approve {
+		return buildPlanApprovePayload(spec, o.option)
+	}
+	if o.revise != "" {
+		b, _ := json.Marshal(map[string]any{"kind": "revise", "feedback": o.revise})
 		return b, ExitOK, nil
 	}
-	if deny {
-		return json.RawMessage(`{"approved":false}`), ExitOK, nil
+	if o.deny || o.cancelAct {
+		return json.RawMessage(`{"kind":"close"}`), ExitOK, nil
 	}
-	if reviseText != "" {
-		b, _ := json.Marshal(map[string]any{"action": "revise", "feedback": reviseText})
-		return b, ExitOK, nil
+	return nil, ExitUsage, fmt.Errorf("unsupported action for plan_review")
+}
+
+func buildPlanApprovePayload(spec pendingInteractionSpec, option string) (json.RawMessage, int, error) {
+	if option == "" {
+		return json.RawMessage(`{"kind":"approve"}`), ExitOK, nil
 	}
-	if cancelAct {
-		return json.RawMessage(`{"cancelled":true}`), ExitOK, nil
+	labels := make([]string, 0, len(spec.Options))
+	for _, opt := range spec.Options {
+		labels = append(labels, opt.Label)
+		if opt.Label == option {
+			b, _ := json.Marshal(map[string]any{"kind": "approve", "selectedOptionLabel": option})
+			return b, ExitOK, nil
+		}
 	}
-	if !json.Valid([]byte(trimmedJSON)) {
-		return nil, ExitUsage, fmt.Errorf("--response-json must be valid JSON")
+	if len(labels) == 0 {
+		return nil, ExitUsage, fmt.Errorf("plan_review interaction has no selectable options")
 	}
-	return json.RawMessage(trimmedJSON), ExitOK, nil
+	return nil, ExitUsage, fmt.Errorf("unknown --option %q (valid: %s)", option, strings.Join(labels, ", "))
 }

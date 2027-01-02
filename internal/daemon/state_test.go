@@ -4,8 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/proto"
 )
 
 func TestDaemonStateAtomicWriteRefusesSymlinkAndReusesOrRotatesCode(t *testing.T) {
@@ -73,5 +75,43 @@ func TestDaemonStateAtomicWriteRefusesSymlinkAndReusesOrRotatesCode(t *testing.T
 	}
 	if raw, _ := os.ReadFile(corruptPath); string(raw) != "{corrupt" {
 		t.Fatalf("corrupt daemon.json was unexpectedly overwritten: %q", raw)
+	}
+}
+
+func TestOfflineTokenExpiryQuotaRecovery(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "daemon.json")
+	for i := range daemon.MaxScopedTokens {
+		if _, _, err := daemon.AddScopedTokenToState(statePath, proto.TokenCreateParams{
+			Label:      "ttl-" + string(rune('a'+i)),
+			Role:       daemon.RoleAgent,
+			TTLSeconds: 1,
+		}); err != nil {
+			t.Fatalf("AddScopedTokenToState[%d]: %v", i, err)
+		}
+	}
+	// While all 8 are active, creating a 9th must fail.
+	if _, _, err := daemon.AddScopedTokenToState(statePath, proto.TokenCreateParams{
+		Label: "overflow",
+		Role:  daemon.RoleAgent,
+	}); err == nil {
+		t.Fatalf("expected 9th active token to fail while 8 are unexpired")
+	}
+
+	// Wait for natural TTL expiration, then creating a 9th must prune expired tokens and succeed.
+	time.Sleep(1150 * time.Millisecond)
+	tok9, st, err := daemon.AddScopedTokenToState(statePath, proto.TokenCreateParams{
+		Label:      "after-expiry",
+		Role:       daemon.RoleAgent,
+		TTLSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("expected 9th token after TTL expiry to succeed, got: %v", err)
+	}
+	if len(st.Tokens) != 1 || st.Tokens[0].ID != tok9.ID {
+		t.Fatalf("expected only 1 active token persisted after pruning expired ones, got %d", len(st.Tokens))
+	}
+	reloaded, err := daemon.LoadState(statePath)
+	if err != nil || len(reloaded.Tokens) != 1 || reloaded.Tokens[0].ID != tok9.ID {
+		t.Fatalf("persisted daemon.json mismatch after expiry pruning: err=%v count=%d", err, len(reloaded.Tokens))
 	}
 }
