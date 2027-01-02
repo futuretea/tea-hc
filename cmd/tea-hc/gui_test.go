@@ -302,4 +302,13 @@ func TestDesktopAPIRequestMethodAllowlistBlocksSecretRPCs(t *testing.T) {
 			t.Fatalf("expected allowlist rejection for %q, got %v", blocked, err)
 		}
 	}
+
+	// CopyLocalPairingURI without Relay URL must fail cleanly without creating daemon.json.
+	api.daemonEnvPath = filepath.Join(dir, "daemon.env")
+	if _, err := api.CopyLocalPairingURI(context.Background(), false); err == nil || !strings.Contains(err.Error(), "Relay URL") {
+		t.Fatalf("expected Relay URL error from CopyLocalPairingURI, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "missing.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed CopyLocalPairingURI must not create daemon.json, stat err=%v", err)
+	}
 }

@@ -2,6 +2,7 @@ import type {
   AttachedPTY,
   AuditEntry,
   ConfigureLocalHostInput,
+  CopyPairingURIResult,
   CreateAgentTokenCopyResult,
   CreateAgentTokenInput,
   DoctorReport,
@@ -70,6 +71,8 @@ export class MyGoTransport implements TeaHcTransport {
       listTokens: () => this.rt.call<TokenSummary[]>("DesktopAPI.ListLocalTokens"),
       createAgentTokenAndCopy: (input: CreateAgentTokenInput) =>
         this.rt.call<CreateAgentTokenCopyResult>("DesktopAPI.CreateAgentTokenAndCopy", input),
+      copyDevicePairingURI: (rotate: boolean) =>
+        this.rt.call<CopyPairingURIResult>("DesktopAPI.CopyLocalPairingURI", rotate),
       revokeToken: (tokenId: string) => this.rt.call<void>("DesktopAPI.RevokeLocalToken", tokenId),
       listAudit: (limit: number, onlyErrors: boolean, tokenId = "") =>
         this.rt.call<AuditEntry[]>("DesktopAPI.ListLocalAudit", limit, onlyErrors, tokenId),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import type {
   ModelInfo,
+  PendingApprovalItem,
   PublicHostProfile,
   SessionItem,
   TeaHcTransport,
@@ -230,6 +231,29 @@ function resolveSessionView(
   return { activeSession, effectiveSessionId, effectiveViewMode };
 }
 
+function derivePendingApprovals(
+  hosts: PublicHostProfile[],
+  sessionsByHost: Record<string, SessionItem[]>,
+): PendingApprovalItem[] {
+  const hostNames = new Map(hosts.map((h) => [h.id, h.name]));
+  const items: PendingApprovalItem[] = [];
+  for (const [hostId, list] of Object.entries(sessionsByHost)) {
+    for (const s of list) {
+      const pending = s.pendingInteractions;
+      if (!pending || pending.length === 0) continue;
+      items.push({
+        hostId,
+        hostName: hostNames.get(hostId) ?? hostId,
+        sessionId: s.id,
+        sessionTitle: s.title,
+        kind: pending[0]!.kind,
+        count: pending.length,
+      });
+    }
+  }
+  return items;
+}
+
 function deriveActiveView(
   state: ReturnType<typeof appReducer>,
   hosts: PublicHostProfile[],
@@ -246,8 +270,10 @@ function deriveActiveView(
   return {
     activeHostName: host ? host.name : "",
     activeStatus,
+    localStatusState: state.statusByHost["local"]?.state ?? "",
     hostConnected: activeStatus?.state === "connected",
     sessions,
+    pendingApprovals: derivePendingApprovals(hosts, state.sessionsByHost),
     activeSession,
     effectiveSessionId,
     effectiveViewMode,
@@ -298,5 +324,14 @@ export function useWorkbenchController(transport: TeaHcTransport) {
     if (target) setViewMode(target.teaBound ? "chat" : "screen");
   };
 
-  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, refreshHosts, ...hostActions, ...sessionActions };
+  const jumpToSession = (hostId: string, sid: string) => {
+    if (hostId !== activeHostId) {
+      setActiveHostId(hostId);
+      void loadHostData(hostId);
+    }
+    setActiveSessionId(sid);
+    setViewMode("chat");
+  };
+
+  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, jumpToSession, refreshHosts, ...hostActions, ...sessionActions };
 }

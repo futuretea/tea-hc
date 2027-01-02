@@ -384,31 +384,48 @@ describe("PairHostModal and TerminalView reconnect behavior", () => {
   });
 });
 
-describe("Local Host Control (This Machine strip & 3-tab HostControlModal)", () => {
-  it("manages local service, doctor, agent tokens, and audit logs from Desktop UI", async () => {
+describe("Local Host Control (Local Daemon strip & 3-tab HostControlModal)", () => {
+  it("manages local service with dirty-gating, 2-step stop, device pairing, audit labels, and tab reset", async () => {
     const demo = createDemoTransport();
     render(<App transport={demo} />);
 
-    // Sidebar status strip appears with live status and opens modal.
+    // Sidebar status strip appears with Local Daemon heading and opens modal.
     const strip = await screen.findByTestId("local-host-strip");
+    expect(within(strip).getByText("Local Daemon")).toBeInTheDocument();
     expect(within(strip).getByText(/Host Online/i)).toBeInTheDocument();
     fireEvent.click(within(strip).getByTestId("manage-host-btn"));
 
     const modal = await screen.findByTestId("host-control-modal");
     expect(await within(modal).findByTestId("host-service-summary")).toHaveTextContent("Running (PID 48210)");
 
+    // Save & Restart Service is disabled while form is clean, enabled after edit.
+    const saveBtn = within(modal).getByRole("button", { name: "Save & Restart Service" });
+    expect(saveBtn).toBeDisabled();
+    fireEvent.change(within(modal).getByLabelText("Approval Webhook URL (Optional)"), {
+      target: { value: "https://hooks.example.com/test" },
+    });
+    expect(saveBtn).not.toBeDisabled();
+
     // Run Doctor inside Service & Relay tab.
     fireEvent.click(within(modal).getByRole("button", { name: "Run Doctor" }));
     expect(await within(modal).findByTestId("host-doctor-results")).toHaveTextContent("daemon_state");
 
-    // Stop Service flips status to Stopped.
+    // Stop Service requires 2-step confirmation before stopping.
     fireEvent.click(within(modal).getByRole("button", { name: "Stop Service" }));
+    const stopConfirm = await within(modal).findByTestId("stop-service-confirm");
+    fireEvent.click(within(stopConfirm).getByRole("button", { name: "Confirm Stop" }));
     await waitFor(() => {
       expect(within(modal).getByTestId("host-service-summary")).toHaveTextContent("Stopped");
     });
 
-    // Switch to Agent Access tab, create & copy prompt, and revoke a token with 2-step confirm.
-    fireEvent.click(within(modal).getByRole("tab", { name: "Agent Access" }));
+    // Switch to Access & Pairing tab: copy device URI, rotate key with 2-step confirm, create agent prompt, and revoke.
+    fireEvent.click(within(modal).getByRole("tab", { name: "Access & Pairing" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "Copy Pairing URI" }));
+    expect(await within(modal).findByTestId("device-copy-banner")).toHaveTextContent(/Copied device pairing URI/i);
+    fireEvent.click(within(modal).getByRole("button", { name: "Rotate Key" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "Confirm Rotate" }));
+    expect(await within(modal).findByTestId("device-copy-banner")).toHaveTextContent(/Rotated host key/i);
+
     expect(within(modal).getByText("chatgpt-sandbox")).toBeInTheDocument();
     fireEvent.click(within(modal).getByRole("button", { name: "Create & Copy Agent Prompt" }));
     expect(await within(modal).findByTestId("token-copy-banner")).toHaveTextContent(/Copied onboarding prompt/i);
@@ -417,8 +434,9 @@ describe("Local Host Control (This Machine strip & 3-tab HostControlModal)", () 
     fireEvent.click(revokeBtns[0]!);
     fireEvent.click(within(modal).getByRole("button", { name: "Confirm" }));
 
-    // Switch to Activity & Logs tab and verify audit table + errors filter + daemon logs.
+    // Switch to Activity & Logs tab: verifies human-readable token label mapping + errors filter + daemon logs.
     fireEvent.click(within(modal).getByRole("tab", { name: "Activity & Logs" }));
+    expect(within(modal).getAllByText("chatgpt-sandbox").length).toBeGreaterThanOrEqual(1);
     expect(within(modal).getByText("git status -sb")).toBeInTheDocument();
     expect(within(modal).getByText("forbidden")).toBeInTheDocument();
     fireEvent.click(within(modal).getByLabelText("Errors & denied only"));
@@ -427,5 +445,73 @@ describe("Local Host Control (This Machine strip & 3-tab HostControlModal)", () 
       expect(within(modal).getByText("forbidden")).toBeInTheDocument();
     });
     expect(within(modal).getByText(/relay room connected/i)).toBeInTheDocument();
+
+    // Closing and reopening modal resets back to Service & Relay tab.
+    fireEvent.click(within(modal).getByRole("button", { name: "Close host control dialog" }));
+    fireEvent.click(within(strip).getByTestId("manage-host-btn"));
+    const reopened = await screen.findByTestId("host-control-modal");
+    expect(await within(reopened).findByTestId("host-service-summary")).toBeInTheDocument();
+  });
+
+  it("aggregates pending approvals across hosts, shows queue count, and requires 2-step confirmation to close sessions", async () => {
+    const demo = createDemoTransport();
+    const origRequest = demo.request.bind(demo);
+    vi.spyOn(demo, "listHosts").mockResolvedValue([
+      { id: "host-a", name: "Host A", isLocal: true },
+      { id: "host-b", name: "Host B", relayUrl: "wss://relay.example.com" },
+    ]);
+    vi.spyOn(demo, "getHostStatus").mockImplementation(async (hostId) => ({
+      hostId,
+      state: "connected",
+      transport: hostId === "host-a" ? "local" : "relay",
+      rttMs: 4,
+    }));
+    const reqSpy = vi.spyOn(demo, "request").mockImplementation(async (hostId, method, params) => {
+      if (method === "sessions.list" && hostId === "host-a") {
+        return {
+          sessions: [
+            { id: "hc:a1", kind: "tea", title: "Local Idle", cwd: "/a", status: "idle", hasPty: true, teaBound: true },
+          ],
+        };
+      }
+      if (method === "sessions.list" && hostId === "host-b") {
+        return {
+          sessions: [
+            {
+              id: "hc:b1",
+              kind: "tea",
+              title: "Remote Approval Job",
+              cwd: "/b",
+              status: "blocked",
+              hasPty: true,
+              teaBound: true,
+              pendingInteractions: [
+                { kind: "confirm", requestId: "r1", category: "exec", title: "Run deploy", message: "Proceed?" },
+                { kind: "confirm", requestId: "r2", category: "exec", title: "Second step", message: "Continue?" },
+              ],
+            },
+          ],
+        };
+      }
+      return origRequest(hostId, method, params);
+    });
+
+    render(<App transport={demo} />);
+    const inbox = await screen.findByTestId("pending-approvals-inbox");
+    expect(within(inbox).getByText("Remote Approval Job")).toBeInTheDocument();
+    expect(within(inbox).getByText(/Host B/i)).toBeInTheDocument();
+
+    // Clicking cross-host approval switches host & shows 1 of 2 queue counter.
+    fireEvent.click(within(inbox).getByRole("button", { name: /Remote Approval Job/i }));
+    expect(await screen.findByTestId("interaction-queue-badge")).toHaveTextContent("Pending interaction 1 of 2");
+
+    // Closing session from header requires 2-step confirmation.
+    fireEvent.click(screen.getByRole("button", { name: "Close active session" }));
+    expect(reqSpy).not.toHaveBeenCalledWith("host-b", "session.kill", expect.anything());
+    const killConfirm = await screen.findByTestId("header-kill-confirm");
+    fireEvent.click(within(killConfirm).getByRole("button", { name: "Confirm Close" }));
+    await waitFor(() => {
+      expect(reqSpy).toHaveBeenCalledWith("host-b", "session.kill", { sessionId: "hc:b1" });
+    });
   });
 });

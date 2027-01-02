@@ -2114,6 +2114,126 @@ select:disabled {
   word-break: break-all;
 }
 
+.host-confirm-row {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.device-pair-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-pair-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+}
+
+.pending-inbox {
+  margin: 8px 10px 2px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pending-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pending-inbox-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--warn-fg);
+}
+
+.pending-inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pending-inbox-row {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: border-color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.pending-inbox-row:hover,
+.pending-inbox-row.active {
+  border-color: var(--warn-border);
+  background: var(--bg-elevated);
+}
+
+.pending-inbox-session {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-inbox-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.session-kill-confirm,
+.header-kill-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.interaction-queue-bar {
+  font-size: 11px;
+  color: var(--warn-fg);
+  padding: 0 2px 6px;
+}
+
 @media (max-width: 640px) {
   .token-form-row {
     grid-template-columns: 1fr;

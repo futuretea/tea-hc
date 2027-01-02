@@ -131,9 +131,32 @@ func buildDaemonAuditLogger(rawPath string) (audit.Logger, string, error) {
 	return al, clean, nil
 }
 
+const daemonHelpText = `tea-hc daemon — run or manage the local host daemon background service
+
+SERVICE SUBCOMMANDS (macOS launchd / Linux systemd --user)
+  tea-hc daemon install [flags]     Interactive setup wizard (or scripted with --relay/--relay-token-stdin)
+  tea-hc daemon status [--json]     Show background service state, relay config, hc, and live bridge counts
+  tea-hc daemon start|stop|restart  Control the installed background daemon service
+  tea-hc daemon logs [-n 50] [-f]   Show or follow secret-scrubbed daemon logs
+  tea-hc daemon uninstall --yes     Remove background service (--purge-env also deletes 0600 daemon.env)
+
+FOREGROUND MODE
+  tea-hc daemon [--relay wss://...] [--relay-token <tok>] [--prevent-sleep] [--no-desktop-notify] [--state <path>]
+`
+
+func printDaemonHelp(out io.Writer) int {
+	fmt.Fprint(out, daemonHelpText)
+	return cli.ExitOK
+}
+
 func runDaemonCLI(args []string) int {
-	if len(args) > 0 && isDaemonServiceSubcommand(args[0]) {
-		return runDaemonSubcommand(args[0], args[1:], os.Stdout, os.Stderr)
+	if len(args) > 0 {
+		if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+			return printDaemonHelp(os.Stdout)
+		}
+		if isDaemonServiceSubcommand(args[0]) {
+			return runDaemonSubcommand(args[0], args[1:], os.Stdout, os.Stderr)
+		}
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	opts, preventSleep, err := parseDaemonOptions(args, logger)

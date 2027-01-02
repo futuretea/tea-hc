@@ -227,8 +227,12 @@ func runDaemonInstall(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "         hint: %s\n", c.Hint)
 		}
 	}
-	fmt.Fprintln(stdout, "\nNext step: create an agent access prompt with:")
-	fmt.Fprintln(stdout, "  tea-hc token create --label my-agent --role agent --prompt --copy")
+	if st.RelayURL != "" {
+		fmt.Fprintln(stdout, "\nNext step: create an agent access prompt with:")
+		fmt.Fprintln(stdout, "  tea-hc token create --label my-agent --role agent --prompt --copy")
+	} else {
+		fmt.Fprintln(stdout, "\nNext step: open the tea-hc desktop app or run 'tea-hc daemon status' (pass --relay wss://... later for remote agents).")
+	}
 	return cli.ExitOK
 }
 

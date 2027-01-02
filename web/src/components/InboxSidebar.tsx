@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import type { HostStatus, LocalHostServiceSnapshot, PublicHostProfile, SessionItem } from "../transport/types";
-import { IconClose, IconPlus, IconTea, IconTerminal } from "./Icons";
+import type { HostStatus, LocalHostServiceSnapshot, PendingApprovalItem, PublicHostProfile, SessionItem } from "../transport/types";
+import { IconAlert, IconClose, IconPlus, IconTea, IconTerminal } from "./Icons";
 import { LocalHostStatusStrip, NewSessionDrawer, SidebarFooter, SidebarHostSection, SidebarToolbar } from "./SidebarControls";
 
 interface InboxSidebarProps {
@@ -8,6 +8,7 @@ interface InboxSidebarProps {
   activeHostId: string;
   status?: HostStatus;
   sessions: SessionItem[];
+  pendingApprovals?: PendingApprovalItem[];
   activeSessionId: string;
   defaultCwd: string;
   open: boolean;
@@ -15,6 +16,7 @@ interface InboxSidebarProps {
   theme: "dark" | "light";
   localService?: LocalHostServiceSnapshot | null;
   onOpenHostControl?: () => void;
+  onJumpToApproval?: (hostId: string, sessionId: string) => void;
   onSelectHost: (hostId: string) => void;
   onOpenPairModal: () => void;
   onRemoveHost: (hostId: string) => Promise<void>;
@@ -48,16 +50,102 @@ function SessionStatusIndicator({ session: s }: { session: SessionItem }) {
   return null;
 }
 
+function PendingApprovalsBanner({
+  items,
+  activeHostId,
+  activeSessionId,
+  onJump,
+}: {
+  items: PendingApprovalItem[];
+  activeHostId: string;
+  activeSessionId: string;
+  onJump: (hostId: string, sessionId: string) => void;
+}) {
+  if (items.length === 0) return null;
+  const total = items.reduce((sum, x) => sum + x.count, 0);
+  return (
+    <section className="pending-inbox" aria-label="Pending approvals" data-testid="pending-approvals-inbox">
+      <div className="pending-inbox-head">
+        <span className="pending-inbox-title">
+          <IconAlert size={12} />
+          <span>Needs Approval</span>
+        </span>
+        <span className="blocked-badge">{total}</span>
+      </div>
+      <ul className="pending-inbox-list">
+        {items.map((item) => {
+          const isCurrent = item.hostId === activeHostId && item.sessionId === activeSessionId;
+          return (
+            <li key={`${item.hostId}::${item.sessionId}`}>
+              <button
+                type="button"
+                className={`pending-inbox-row ${isCurrent ? "active" : ""}`}
+                onClick={() => onJump(item.hostId, item.sessionId)}
+              >
+                <span className="pending-inbox-session">{item.sessionTitle}</span>
+                <span className="pending-inbox-meta">{item.hostName} · {item.kind.replace("_", " ")}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function SessionKillControl({
+  title,
+  confirming,
+  onRequestConfirm,
+  onConfirm,
+  onCancel,
+}: {
+  title: string;
+  confirming: boolean;
+  onRequestConfirm: () => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  if (confirming) {
+    return (
+      <span className="session-kill-confirm" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="btn-danger btn-xs" onClick={onConfirm}>Kill</button>
+        <button type="button" className="btn-ghost btn-xs" onClick={onCancel}>No</button>
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="session-kill-btn"
+      title={`Close ${title}`}
+      aria-label={`Close session ${title}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onRequestConfirm();
+      }}
+    >
+      <IconClose size={13} />
+    </button>
+  );
+}
+
 function SessionListRow({
   session: s,
   active,
+  confirmKill,
   onSelect,
-  onKill,
+  onAskKill,
+  onConfirmKill,
+  onCancelKill,
 }: {
   session: SessionItem;
   active: boolean;
+  confirmKill: boolean;
   onSelect: (id: string) => void;
-  onKill: (id: string) => Promise<void>;
+  onAskKill: (id: string) => void;
+  onConfirmKill: (id: string) => Promise<void>;
+  onCancelKill: () => void;
 }) {
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -89,18 +177,13 @@ function SessionListRow({
           </div>
         </div>
         {s.id.startsWith("hc:") && (
-          <button
-            type="button"
-            className="session-kill-btn"
-            title={`Close ${s.title}`}
-            aria-label={`Close session ${s.title}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void onKill(s.id);
-            }}
-          >
-            <IconClose size={13} />
-          </button>
+          <SessionKillControl
+            title={s.title}
+            confirming={confirmKill}
+            onRequestConfirm={() => onAskKill(s.id)}
+            onConfirm={() => { onCancelKill(); void onConfirmKill(s.id); }}
+            onCancel={onCancelKill}
+          />
         )}
       </div>
     </li>
@@ -111,14 +194,20 @@ function SessionGroupSection({
   label,
   sessions,
   activeSessionId,
+  confirmKillId,
   onSelect,
-  onKill,
+  onAskKill,
+  onConfirmKill,
+  onCancelKill,
 }: {
   label: string;
   sessions: SessionItem[];
   activeSessionId: string;
+  confirmKillId: string;
   onSelect: (id: string) => void;
-  onKill: (id: string) => Promise<void>;
+  onAskKill: (id: string) => void;
+  onConfirmKill: (id: string) => Promise<void>;
+  onCancelKill: () => void;
 }) {
   if (sessions.length === 0) return null;
   return (
@@ -129,7 +218,16 @@ function SessionGroupSection({
       </div>
       <ul className="session-list">
         {sessions.map((s) => (
-          <SessionListRow key={s.id} session={s} active={s.id === activeSessionId} onSelect={onSelect} onKill={onKill} />
+          <SessionListRow
+            key={s.id}
+            session={s}
+            active={s.id === activeSessionId}
+            confirmKill={confirmKillId === s.id}
+            onSelect={onSelect}
+            onAskKill={onAskKill}
+            onConfirmKill={onConfirmKill}
+            onCancelKill={onCancelKill}
+          />
         ))}
       </ul>
     </section>
@@ -155,12 +253,9 @@ function SessionListBody({
   onKillSession: (id: string) => Promise<void>;
   onOpenNewTea: () => void;
 }) {
+  const [confirmKillId, setConfirmKillId] = useState("");
   if (teaSessions.length === 0 && terminalSessions.length === 0) {
-    const emptyText = !hostConnected
-      ? "Host disconnected."
-      : hasQuery
-        ? "No sessions match your filter."
-        : "No active sessions yet.";
+    const emptyText = !hostConnected ? "Host disconnected." : hasQuery ? "No sessions match your filter." : "No active sessions yet.";
     return (
       <div className="sidebar-empty">
         <p>{emptyText}</p>
@@ -173,10 +268,11 @@ function SessionListBody({
       </div>
     );
   }
+  const shared = { activeSessionId, confirmKillId, onSelect: onSelectSession, onAskKill: setConfirmKillId, onConfirmKill: onKillSession, onCancelKill: () => setConfirmKillId("") };
   return (
     <div role="listbox" aria-label="Active sessions">
-      <SessionGroupSection label="Tea Sessions" sessions={teaSessions} activeSessionId={activeSessionId} onSelect={onSelectSession} onKill={onKillSession} />
-      <SessionGroupSection label="Terminals" sessions={terminalSessions} activeSessionId={activeSessionId} onSelect={onSelectSession} onKill={onKillSession} />
+      <SessionGroupSection label="Tea Sessions" sessions={teaSessions} {...shared} />
+      <SessionGroupSection label="Terminals" sessions={terminalSessions} {...shared} />
     </div>
   );
 }
@@ -233,7 +329,6 @@ function useSessionCreator(
 export function InboxSidebar(props: InboxSidebarProps) {
   const [query, setQuery] = useState("");
   const creator = useSessionCreator(props.defaultCwd, props.hostConnected, props.onCreateSession, props.onCloseMobile);
-
   const filtered = useMemo(() => filterSessionsByQuery(props.sessions, query), [props.sessions, query]);
   const teaSessions = useMemo(() => filtered.filter((s) => s.teaBound), [filtered]);
   const terminalSessions = useMemo(() => filtered.filter((s) => !s.teaBound), [filtered]);
@@ -250,6 +345,14 @@ export function InboxSidebar(props: InboxSidebarProps) {
           onOpenPairModal={props.onOpenPairModal}
           onRemoveHost={props.onRemoveHost}
         />
+        {props.onJumpToApproval && (
+          <PendingApprovalsBanner
+            items={props.pendingApprovals ?? []}
+            activeHostId={props.activeHostId}
+            activeSessionId={props.activeSessionId}
+            onJump={(h, s) => { props.onJumpToApproval!(h, s); props.onCloseMobile(); }}
+          />
+        )}
         <SidebarToolbar query={query} hostConnected={props.hostConnected} onQueryChange={setQuery} onOpenCreator={creator.open} />
         {creator.creating && (
           <NewSessionDrawer
@@ -276,12 +379,7 @@ export function InboxSidebar(props: InboxSidebarProps) {
             onOpenNewTea={() => creator.open("tea")}
           />
         </div>
-        {props.onOpenHostControl && (
-          <LocalHostStatusStrip
-            snapshot={props.localService ?? null}
-            onOpenHostControl={props.onOpenHostControl}
-          />
-        )}
+        {props.onOpenHostControl && <LocalHostStatusStrip snapshot={props.localService ?? null} onOpenHostControl={props.onOpenHostControl} />}
         <SidebarFooter theme={props.theme} onToggleTheme={props.onToggleTheme} />
       </aside>
     </>

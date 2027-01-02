@@ -18,6 +18,11 @@ export function InteractionBar({ interactions, onRespond }: InteractionBarProps)
 
   return (
     <section className="interaction-bar" aria-label="Pending interaction" data-testid="interaction-bar">
+      {interactions.length > 1 && (
+        <div className="interaction-queue-bar mono" data-testid="interaction-queue-badge">
+          Pending interaction 1 of {interactions.length}
+        </div>
+      )}
       {active.kind === "confirm" && <ConfirmCard key={active.requestId} req={active} onRespond={onRespond} />}
       {active.kind === "plan_review" && (
         <PlanReviewCard key={active.requestId} req={active} onRespond={onRespond} />

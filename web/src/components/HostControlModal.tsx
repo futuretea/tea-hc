@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type {
   AuditEntry,
   ConfigureLocalHostInput,
+  CopyPairingURIResult,
   CreateAgentTokenCopyResult,
   CreateAgentTokenInput,
   DoctorReport,
@@ -34,6 +35,7 @@ function useHostControlData(
   const [logs, setLogs] = useState("");
   const [onlyErrors, setOnlyErrors] = useState(false);
   const [lastCopy, setLastCopy] = useState<CreateAgentTokenCopyResult | null>(null);
+  const [lastDeviceCopy, setLastDeviceCopy] = useState<CopyPairingURIResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -62,20 +64,21 @@ function useHostControlData(
   useEffect(() => {
     if (!open) return;
     setLastCopy(null);
+    setLastDeviceCopy(null);
     void refreshAll(onlyErrors);
   }, [open, onlyErrors, refreshAll]);
 
   return {
     snapshot, setSnapshot, doctor, setDoctor, tokens, setTokens,
     entries, logs, onlyErrors, setOnlyErrors, lastCopy, setLastCopy,
-    busy, setBusy, error, setError, refreshAll,
+    lastDeviceCopy, setLastDeviceCopy, busy, setBusy, error, setError, refreshAll,
   };
 }
 
 function HostModalTabsBar({ activeTab, onSelect }: { activeTab: HostTab; onSelect: (t: HostTab) => void }) {
   const tabs: Array<{ id: HostTab; label: string }> = [
     { id: "service", label: "Service & Relay" },
-    { id: "access", label: "Agent Access" },
+    { id: "access", label: "Access & Pairing" },
     { id: "activity", label: "Activity & Logs" },
   ];
   return (
@@ -135,6 +138,16 @@ function useHostControlActions(
         data.setLastCopy(res);
         data.setTokens(await hostControl.listTokens());
       }),
+    handleCopyDeviceURI: (rotate: boolean) =>
+      runAction(async () => {
+        const res = await hostControl.copyDevicePairingURI(rotate);
+        data.setLastDeviceCopy(res);
+        if (rotate) {
+          const next = await hostControl.getService();
+          data.setSnapshot(next);
+          onServiceChanged(next);
+        }
+      }),
     handleRevokeToken: (tokenId: string) =>
       runAction(async () => {
         await hostControl.revokeToken(tokenId);
@@ -173,6 +186,8 @@ function HostModalBody({
           hasRelay={Boolean(data.snapshot.service.relayUrl)}
           busy={data.busy}
           lastCopy={data.lastCopy}
+          lastDeviceCopy={data.lastDeviceCopy}
+          onCopyDeviceURI={actions.handleCopyDeviceURI}
           onCreate={actions.handleCreateToken}
           onRevoke={actions.handleRevokeToken}
         />
@@ -180,6 +195,7 @@ function HostModalBody({
       {tab === "activity" && (
         <ActivityLogsTab
           entries={data.entries}
+          tokens={data.tokens}
           logs={data.logs}
           onlyErrors={data.onlyErrors}
           busy={data.busy}
@@ -197,6 +213,10 @@ export function HostControlModal({ open, hostControl, onClose, onServiceChanged 
   const actions = useHostControlActions(hostControl, data, onServiceChanged);
 
   useEffect(() => {
+    if (open) setTab("service");
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -212,7 +232,7 @@ export function HostControlModal({ open, hostControl, onClose, onServiceChanged 
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="This Machine Host Control"
+      aria-label="Local Daemon Host Control"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -220,9 +240,9 @@ export function HostControlModal({ open, hostControl, onClose, onServiceChanged 
       <div className="modal-card modal-card-wide" data-testid="host-control-modal">
         <div className="modal-header">
           <div>
-            <h2 className="modal-title">This Machine</h2>
+            <h2 className="modal-title">Local Daemon</h2>
             <p className="field-helper">
-              Manage the local tea-hc background daemon, AI Agent access tokens, and audit logs.
+              Manage this machine&apos;s background service, device pairing, AI Agent tokens, and audit logs.
             </p>
           </div>
           <button type="button" className="icon-btn" aria-label="Close host control dialog" onClick={onClose}>

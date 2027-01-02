@@ -19,16 +19,29 @@ curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/insta
 - **Desktop client (`tea-hc`)**: built on `github.com/egoist/mygo` WebView mode with an embedded React + TypeScript + `xterm.js` frontend decoupled via `TeaHcTransport`.
 - **Pairing (`tea-hc pair`)**: prints or rotates (`--rotate`) `tea-hc://connect?u=...&k=...` URIs backed by `0600` symlink-safe `daemon.json`.
 
-## Inner-Network Host Setup (`herdr` only, `@futuretea/tea` optional)
+## Host Machine Setup (`herdr` only, `@futuretea/tea` optional)
+
+### Option A: Desktop App (Zero Terminal Required)
+
+Open `tea-hc` on your host machine and click **Local Daemon → Manage** in the bottom-left sidebar:
+- **Service & Relay**: configure your Relay URL / token, macOS idle-sleep guard (`caffeinate -i`), and native approval notifications; install/start/restart/stop the OS background service (`launchd` / `systemd --user`); run inline **Doctor** diagnostics.
+- **Access & Pairing**: copy a device pairing URI for your other machines, or 1-click **Create & Copy Agent Prompt** for ChatGPT / AI Agents (secrets never enter the WebView).
+- **Activity & Logs**: inspect redacted audit entries and recent daemon logs.
+
+### Option B: CLI (macOS or Headless Linux)
 
 ```bash
-# 1. Start host daemon connecting outbound to your public tea-relay
-tea-hc daemon --relay wss://relay.example.com
+# 1. Interactive 3-step setup wizard (or scriptable via --relay / --relay-token-stdin)
+#    Installs launchd (macOS) or systemd --user (Linux) + 0600 daemon.env and runs doctor
+tea-hc daemon install
 
-# 2. Verify local hc socket, daemon state, and relay /healthz
+# 2. Daily host operations
+tea-hc daemon status
+tea-hc daemon logs -f
+tea-hc audit -n 25
 tea-hc doctor
 
-# 3. Print admin pairing URI, or generate a one-paste onboarding prompt for an AI Agent
+# 3. Pair another device or generate a one-paste onboarding prompt for an AI Agent
 tea-hc pair
 tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 168h --prompt --copy
 tea-hc token ls
@@ -37,7 +50,7 @@ tea-hc token revoke <tokenId> --yes
 
 > **Security boundary note**: `allowedRoots` is enforced strictly on `file.stat`/`file.get`/`file.put`, `host.exec` `cwd`, and `session.create` `cwd`. Because `hc` runs processes under the host OS user (not a container/chroot), use `--role readonly` (or OS-level user isolation) when strict filesystem sandboxing is required.
 
-For persistent background operation, see [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) (Linux user `systemd`) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist) (macOS `launchd`).
+Upgrading a running host daemon in place: `curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh -s -- --restart`. Manual service templates remain available in [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist).
 
 ## Ephemeral Agent / ChatGPT Linux Shell Quickstart
 

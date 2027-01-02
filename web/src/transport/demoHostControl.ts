@@ -94,30 +94,39 @@ function makeDemoToken(input: CreateAgentTokenInput): TokenSummary {
   };
 }
 
+const DEMO_DOCTOR_REPORT = {
+  mode: "host",
+  ok: true,
+  checks: [
+    { name: "daemon_state", status: "pass" as const, detail: "daemon.json valid (0600)" },
+    { name: "hc_socket", status: "pass" as const, detail: "connected to herdr-core (2 terminals)", rttMs: 3 },
+    { name: "relay_healthz", status: "pass" as const, detail: "wss://relay.example.com reachable", rttMs: 24 },
+  ],
+};
+
+const DEMO_INITIAL_TOKENS: TokenSummary[] = [
+  {
+    id: "tok_demo01",
+    label: "chatgpt-sandbox",
+    role: "agent",
+    allowedRoots: ["/workspace"],
+    allowExec: true,
+    allowApprove: false,
+    createdAt: "2026-12-29T08:40:00Z",
+    expiresAt: "2027-01-05T08:40:00Z",
+  },
+];
+
 export function createDemoHostControl(): LocalHostControlAPI {
   let snapshot = initialDemoHostSnapshot();
-  let tokens: TokenSummary[] = [
-    {
-      id: "tok_demo01",
-      label: "chatgpt-sandbox",
-      role: "agent",
-      allowedRoots: ["/workspace"],
-      allowExec: true,
-      allowApprove: false,
-      createdAt: "2026-12-29T08:40:00Z",
-      expiresAt: "2027-01-05T08:40:00Z",
-    },
-  ];
+  let tokens: TokenSummary[] = [...DEMO_INITIAL_TOKENS];
   const clone = (): LocalHostServiceSnapshot => ({
     service: { ...snapshot.service },
     ...(snapshot.hostInfo ? { hostInfo: { ...snapshot.hostInfo } } : {}),
   });
   return {
     getService: async () => clone(),
-    configureService: async (input) => {
-      snapshot = applyDemoHostConfig(snapshot, input);
-      return clone();
-    },
+    configureService: async (input) => { snapshot = applyDemoHostConfig(snapshot, input); return clone(); },
     controlService: async (action) => {
       const running = action !== "stop";
       snapshot = {
@@ -126,28 +135,21 @@ export function createDemoHostControl(): LocalHostControlAPI {
       };
       return clone();
     },
-    runDoctor: async () => ({
-      mode: "host",
-      ok: true,
-      checks: [
-        { name: "daemon_state", status: "pass", detail: "daemon.json valid (0600)" },
-        { name: "hc_socket", status: "pass", detail: "connected to herdr-core (2 terminals)", rttMs: 3 },
-        { name: "relay_healthz", status: "pass", detail: "wss://relay.example.com reachable", rttMs: 24 },
-      ],
-    }),
+    runDoctor: async () => DEMO_DOCTOR_REPORT,
     listTokens: async () => [...tokens],
     createAgentTokenAndCopy: async (input) => {
       const created = makeDemoToken(input);
       tokens = [created, ...tokens];
-      return {
-        token: created,
-        copied: true,
-        message: `Copied onboarding prompt for "${created.label}" to clipboard. Paste it into ChatGPT or your AI Agent.`,
-      };
+      return { token: created, copied: true, message: `Copied onboarding prompt for "${created.label}" to clipboard. Paste it into ChatGPT or your AI Agent.` };
     },
-    revokeToken: async (id) => {
-      tokens = tokens.filter((t) => t.id !== id);
-    },
+    copyDevicePairingURI: async (rotate) => ({
+      copied: true,
+      rotated: rotate,
+      message: rotate
+        ? "Rotated host key and copied new pairing URI to clipboard. Existing paired devices must re-pair."
+        : "Copied device pairing URI to clipboard. Paste it into Pair Remote Host on your other device.",
+    }),
+    revokeToken: async (id) => { tokens = tokens.filter((t) => t.id !== id); },
     listAudit: async (limit, onlyErrors, tokenId) =>
       DEMO_AUDIT_ENTRIES.filter((e) => (!onlyErrors || !e.ok) && (!tokenId || e.tokenId === tokenId)).slice(-limit),
     readLogs: async () =>

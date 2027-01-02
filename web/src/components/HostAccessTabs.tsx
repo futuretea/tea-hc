@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   AuditEntry,
+  CopyPairingURIResult,
   CreateAgentTokenCopyResult,
   CreateAgentTokenInput,
   TokenSummary,
@@ -141,11 +142,69 @@ function TokenRow({
   );
 }
 
+function DevicePairingCard({
+  hasRelay,
+  busy,
+  lastDeviceCopy,
+  onCopyDeviceURI,
+}: {
+  hasRelay: boolean;
+  busy: boolean;
+  lastDeviceCopy: CopyPairingURIResult | null;
+  onCopyDeviceURI: (rotate: boolean) => Promise<void>;
+}) {
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  return (
+    <div className="device-pair-card" data-testid="device-pair-card">
+      <div className="device-pair-head">
+        <div>
+          <div className="section-mini-title">Pair Another Device (Admin)</div>
+          <p className="field-helper">
+            Copy this machine&apos;s pairing URI directly to your clipboard for another desktop or CLI client.
+          </p>
+        </div>
+        <div className="host-action-left">
+          <button type="button" className="btn-secondary btn-sm" disabled={busy || !hasRelay} onClick={() => void onCopyDeviceURI(false)}>
+            Copy Pairing URI
+          </button>
+          {confirmRotate ? (
+            <button
+              type="button"
+              className="btn-danger btn-sm"
+              disabled={busy || !hasRelay}
+              onClick={() => { setConfirmRotate(false); void onCopyDeviceURI(true); }}
+            >
+              Confirm Rotate
+            </button>
+          ) : (
+            <button type="button" className="btn-ghost btn-sm" disabled={busy || !hasRelay} onClick={() => setConfirmRotate(true)}>
+              Rotate Key
+            </button>
+          )}
+        </div>
+      </div>
+      {confirmRotate && (
+        <p className="field-helper">
+          Rotating invalidates existing paired devices and restarts the daemon.{" "}
+          <button type="button" className="link-btn" onClick={() => setConfirmRotate(false)}>Cancel</button>
+        </p>
+      )}
+      {lastDeviceCopy && (
+        <div className="host-callout callout-ok" role="status" data-testid="device-copy-banner">
+          <span>{lastDeviceCopy.message}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AgentAccessTab({
   tokens,
   hasRelay,
   busy,
   lastCopy,
+  lastDeviceCopy,
+  onCopyDeviceURI,
   onCreate,
   onRevoke,
 }: {
@@ -153,12 +212,16 @@ export function AgentAccessTab({
   hasRelay: boolean;
   busy: boolean;
   lastCopy: CreateAgentTokenCopyResult | null;
+  lastDeviceCopy: CopyPairingURIResult | null;
+  onCopyDeviceURI: (rotate: boolean) => Promise<void>;
   onCreate: (input: CreateAgentTokenInput) => Promise<void>;
   onRevoke: (tokenId: string) => Promise<void>;
 }) {
   const [confirmId, setConfirmId] = useState("");
   return (
     <div className="host-tab-body">
+      <DevicePairingCard hasRelay={hasRelay} busy={busy} lastDeviceCopy={lastDeviceCopy} onCopyDeviceURI={onCopyDeviceURI} />
+      <div className="section-mini-title">AI Agent Access (Scoped Tokens)</div>
       <TokenCreateForm busy={busy} hasRelay={hasRelay} onCreate={onCreate} />
       {lastCopy && (
         <div className="host-callout callout-ok" role="status" data-testid="token-copy-banner">
@@ -199,13 +262,21 @@ function formatAuditShortTime(ts: string): string {
   return ts;
 }
 
-function AuditRow({ entry: e }: { entry: AuditEntry }) {
+function describeAuditActor(e: AuditEntry, tokenLabels: Record<string, string>) {
+  const label = e.tokenId ? tokenLabels[e.tokenId] : undefined;
+  const actor = label || e.tokenId || e.role;
+  const title = label && e.tokenId ? `${label} (${e.tokenId})` : actor;
+  return { actor, title };
+}
+
+function AuditRow({ entry: e, tokenLabels }: { entry: AuditEntry; tokenLabels: Record<string, string> }) {
   const target = e.command || e.path || e.sessionId || "-";
   const status = e.ok ? "ok" : e.errorCode || "err";
+  const { actor, title } = describeAuditActor(e, tokenLabels);
   return (
     <tr>
       <td>{formatAuditShortTime(e.ts)}</td>
-      <td>{e.tokenId || e.role}</td>
+      <td className="cell-trunc" title={title}>{actor}</td>
       <td>{e.method}</td>
       <td className="cell-trunc" title={target}>{target}</td>
       <td className={e.ok ? "status-ok-text" : "status-err-text"}>{status}</td>
@@ -216,6 +287,7 @@ function AuditRow({ entry: e }: { entry: AuditEntry }) {
 
 export function ActivityLogsTab({
   entries,
+  tokens,
   logs,
   onlyErrors,
   busy,
@@ -223,12 +295,18 @@ export function ActivityLogsTab({
   onRefresh,
 }: {
   entries: AuditEntry[];
+  tokens: TokenSummary[];
   logs: string;
   onlyErrors: boolean;
   busy: boolean;
   onToggleErrors: (next: boolean) => void;
   onRefresh: () => void;
 }) {
+  const tokenLabels = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const t of tokens) m[t.id] = t.label;
+    return m;
+  }, [tokens]);
   return (
     <div className="host-tab-body">
       <div className="activity-toolbar">
@@ -250,7 +328,7 @@ export function ActivityLogsTab({
               <tr><th>Time</th><th>Actor</th><th>Method</th><th>Target</th><th>Status</th><th>ms</th></tr>
             </thead>
             <tbody>
-              {entries.map((e, i) => <AuditRow key={`${e.ts}-${i}`} entry={e} />)}
+              {entries.map((e, i) => <AuditRow key={`${e.ts}-${i}`} entry={e} tokenLabels={tokenLabels} />)}
             </tbody>
           </table>
         </div>

@@ -145,21 +145,29 @@ function WorkbenchMainPanel({
   );
 }
 
-function useLocalHostService(transport: TeaHcTransport) {
+function useLocalHostService(transport: TeaHcTransport, localStatusState: string) {
   const [localService, setLocalService] = useState<LocalHostServiceSnapshot | null>(null);
+  const fetchService = useCallback(() => {
+    if (!transport.hostControl) return;
+    void transport.hostControl.getService().then(setLocalService).catch(() => undefined);
+  }, [transport]);
+
+  useEffect(() => {
+    fetchService();
+  }, [fetchService, localStatusState]);
+
   useEffect(() => {
     if (!transport.hostControl) return;
-    let active = true;
-    void transport.hostControl
-      .getService()
-      .then((snap) => {
-        if (active) setLocalService(snap);
-      })
-      .catch(() => undefined);
+    const onFocus = () => fetchService();
+    const onVis = () => { if (document.visibilityState === "visible") fetchService(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
     return () => {
-      active = false;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
     };
-  }, [transport]);
+  }, [transport, fetchService]);
+
   return { localService, setLocalService };
 }
 
@@ -170,7 +178,7 @@ export function App({ transport: injectedTransport }: AppProps) {
   const [hostModalOpen, setHostModalOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">(getInitialTheme);
   const wb = useWorkbenchController(transport);
-  const { localService, setLocalService } = useLocalHostService(transport);
+  const { localService, setLocalService } = useLocalHostService(transport, wb.localStatusState);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
 
@@ -187,6 +195,7 @@ export function App({ transport: injectedTransport }: AppProps) {
         activeHostId={wb.activeHostId}
         status={wb.activeStatus}
         sessions={wb.sessions}
+        pendingApprovals={wb.pendingApprovals}
         activeSessionId={wb.effectiveSessionId}
         defaultCwd={wb.activeSession?.cwd ?? ""}
         open={sidebarOpen}
@@ -194,6 +203,7 @@ export function App({ transport: injectedTransport }: AppProps) {
         theme={theme}
         localService={localService}
         onOpenHostControl={openHostControl}
+        onJumpToApproval={wb.jumpToSession}
         onSelectHost={wb.selectHost}
         onOpenPairModal={() => setPairOpen(true)}
         onRemoveHost={wb.removeHost}

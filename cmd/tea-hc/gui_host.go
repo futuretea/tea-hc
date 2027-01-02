@@ -353,6 +353,77 @@ func (a *DesktopAPI) ListLocalAudit(limit int, onlyErrors bool, tokenID string) 
 	})
 }
 
+// CopyPairingURIResult reports device pairing URI clipboard copy without exposing any secret to WebView.
+type CopyPairingURIResult struct {
+	Copied  bool   `json:"copied"`
+	Rotated bool   `json:"rotated,omitempty"`
+	Message string `json:"message"`
+}
+
+func (a *DesktopAPI) formatAndCopyDeviceURI(relayURL, lanURL string, rotate bool) error {
+	loadFn := daemon.LoadOrCreateState
+	if rotate {
+		loadFn = daemon.RotateStateConnectCode
+	}
+	st, err := loadFn(a.daemonStatePath)
+	if err != nil {
+		return err
+	}
+	code, err := e2e.DecodeConnectCode(st.ConnectCode)
+	if err != nil {
+		return err
+	}
+	uri, err := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: relayURL, LANURL: lanURL, ConnectCode: code})
+	if err != nil {
+		return err
+	}
+	if err := cli.CopyToClipboard(uri); err != nil {
+		return fmt.Errorf("clipboard copy failed: %w", err)
+	}
+	return nil
+}
+
+// CopyLocalPairingURI copies the local host's admin pairing URI (optionally rotating connectCode first)
+// to the OS clipboard strictly inside Go. Neither connectCode nor the pairing URI is returned to WebView.
+func (a *DesktopAPI) CopyLocalPairingURI(ctx context.Context, rotate bool) (CopyPairingURIResult, error) {
+	svcSt, err := hostsvc.Status(a.daemonEnvPath, a.daemonStatePath)
+	if err != nil {
+		return CopyPairingURIResult{}, err
+	}
+	existing, err := loadExistingStateReadOnly(a.daemonStatePath)
+	if err != nil {
+		return CopyPairingURIResult{}, err
+	}
+	relayURL, lanURL, err := resolvePairEndpoints(existing, svcSt.RelayURL, "")
+	if err != nil {
+		return CopyPairingURIResult{}, errors.New("configure a Relay URL in Service & Relay before copying a device pairing URI")
+	}
+	if err := cli.CheckClipboardAvailable(); err != nil {
+		return CopyPairingURIResult{}, err
+	}
+	if err := a.formatAndCopyDeviceURI(relayURL, lanURL, rotate); err != nil {
+		return CopyPairingURIResult{}, err
+	}
+	if !rotate {
+		return CopyPairingURIResult{
+			Copied:  true,
+			Message: "Copied device pairing URI to clipboard. Paste it into Pair Remote Host on your other device.",
+		}, nil
+	}
+	if svcSt.Running {
+		if _, rerr := hostsvc.Restart(a.daemonEnvPath, a.daemonStatePath); rerr != nil {
+			return CopyPairingURIResult{}, fmt.Errorf("key rotated and copied, but service restart failed: %w", rerr)
+		}
+		a.waitForLocalDaemonReady(ctx, existing.LocalURL, true)
+		a.reloadLocalHost()
+	}
+	return CopyPairingURIResult{
+		Copied:  true,
+		Rotated: true,
+		Message: "Rotated host key and copied new pairing URI to clipboard. Existing paired devices must re-pair.",
+	}, nil
+}
+
 // ReadLocalDaemonLogs returns the secret-scrubbed tail of the local daemon stderr log.
 func (a *DesktopAPI) ReadLocalDaemonLogs(maxLines int) (string, error) {
 	return hostsvc.ReadLogs(a.daemonStatePath, maxLines)

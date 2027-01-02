@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { HostStatus, SessionItem } from "../transport/types";
 import { IconAlert, IconChat, IconFolder, IconMenu, IconPlus, IconTea, IconTerminal, IconTrash } from "./Icons";
 
@@ -80,6 +80,41 @@ function ActiveSessionTitle({ activeSession, hostName }: { activeSession?: Sessi
   );
 }
 
+function HeaderKillButton({
+  sessionId,
+  onKillSession,
+}: {
+  sessionId: string;
+  onKillSession: (sessionId: string) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => { setConfirming(false); }, [sessionId]);
+
+  if (confirming) {
+    return (
+      <span className="header-kill-confirm" data-testid="header-kill-confirm">
+        <button type="button" className="btn-danger btn-xs" onClick={() => { setConfirming(false); void onKillSession(sessionId); }}>
+          Confirm Close
+        </button>
+        <button type="button" className="btn-ghost btn-xs" onClick={() => setConfirming(false)}>
+          Cancel
+        </button>
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="icon-btn icon-btn-danger"
+      title="Close terminal"
+      aria-label="Close active session"
+      onClick={() => setConfirming(true)}
+    >
+      <IconTrash size={14} />
+    </button>
+  );
+}
+
 export function WorkspaceHeader({
   hostName,
   activeSession,
@@ -114,15 +149,7 @@ export function WorkspaceHeader({
           <HeaderViewTabs effectiveViewMode={effectiveViewMode} onChangeViewMode={onChangeViewMode} />
         )}
         {activeSession?.id.startsWith("hc:") && (
-          <button
-            type="button"
-            className="icon-btn icon-btn-danger"
-            title="Close terminal"
-            aria-label="Close active session"
-            onClick={() => void onKillSession(activeSession.id)}
-          >
-            <IconTrash size={14} />
-          </button>
+          <HeaderKillButton sessionId={activeSession.id} onKillSession={onKillSession} />
         )}
       </div>
     </header>

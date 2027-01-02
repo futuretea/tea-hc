@@ -251,7 +251,7 @@ export function LocalHostStatusStrip({
       <div className="local-host-strip-meta">
         <span className={`local-host-dot ${info.dot}`} />
         <div className="local-host-strip-text">
-          <div className="local-host-strip-title">This Machine</div>
+          <div className="local-host-strip-title">Local Daemon</div>
           <div className="local-host-strip-sub">{info.sub}</div>
         </div>
       </div>

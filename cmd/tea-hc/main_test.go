@@ -155,4 +155,15 @@ func TestRunAuditCLIAndDaemonSubcommands(t *testing.T) {
 			t.Fatalf("scrubAuditText leaked secret %q in %q", secret, scrubbed)
 		}
 	}
+
+	// Verify daemon --help shows service subcommands before foreground flags.
+	var helpBuf bytes.Buffer
+	if code := printDaemonHelp(&helpBuf); code != cli.ExitOK {
+		t.Fatalf("printDaemonHelp exit=%d", code)
+	}
+	for _, sub := range []string{"daemon install", "daemon status", "daemon start|stop|restart", "daemon logs", "daemon uninstall"} {
+		if !strings.Contains(helpBuf.String(), sub) {
+			t.Fatalf("expected %q in daemon help:\n%s", sub, helpBuf.String())
+		}
+	}
 }

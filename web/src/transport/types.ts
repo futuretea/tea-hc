@@ -227,6 +227,21 @@ export interface CreateAgentTokenCopyResult {
   message: string;
 }
 
+export interface CopyPairingURIResult {
+  copied: boolean;
+  rotated?: boolean;
+  message: string;
+}
+
+export interface PendingApprovalItem {
+  hostId: string;
+  hostName: string;
+  sessionId: string;
+  sessionTitle: string;
+  kind: InteractionRequest["kind"];
+  count: number;
+}
+
 export interface AuditEntry {
   ts: string;
   clientId: string;
@@ -249,6 +264,7 @@ export interface LocalHostControlAPI {
   runDoctor(): Promise<DoctorReport>;
   listTokens(): Promise<TokenSummary[]>;
   createAgentTokenAndCopy(input: CreateAgentTokenInput): Promise<CreateAgentTokenCopyResult>;
+  copyDevicePairingURI(rotate: boolean): Promise<CopyPairingURIResult>;
   revokeToken(tokenId: string): Promise<void>;
   listAudit(limit: number, onlyErrors: boolean, tokenId?: string): Promise<AuditEntry[]>;
   readLogs(maxLines: number): Promise<string>;

@@ -226,23 +226,75 @@ function ServiceConfigFields({
   );
 }
 
+function isServiceFormDirty(form: ServiceFormState, s: HostServiceStatus): boolean {
+  return (
+    form.relayUrl.trim() !== (s.relayUrl ?? "").trim() ||
+    form.relayAuthToken.trim() !== "" ||
+    form.clearRelayToken ||
+    form.webhookUrl.trim() !== (s.webhookUrl ?? "").trim() ||
+    form.preventSleep !== s.preventSleep ||
+    form.desktopNotify !== s.desktopNotify
+  );
+}
+
+function StopServiceConfirm({
+  remoteClients,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  remoteClients: number;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const impact =
+    remoteClients > 0
+      ? `Stop background service? This will disconnect ${remoteClients} remote client${remoteClients === 1 ? "" : "s"}.`
+      : "Stop background service? Remote clients will not be able to reach this machine until restarted.";
+  return (
+    <div className="host-callout callout-warn host-confirm-row" role="alert" data-testid="stop-service-confirm">
+      <span>{impact}</span>
+      <div className="host-action-left">
+        <button type="button" className="btn-danger btn-xs" disabled={busy} onClick={onConfirm}>
+          Confirm Stop
+        </button>
+        <button type="button" className="btn-ghost btn-xs" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function primaryServiceButtonLabel(busy: boolean, installed: boolean): string {
+  if (busy) return "Applying...";
+  return installed ? "Save & Restart Service" : "Install & Start Service";
+}
+
 function ServiceActionBar({
   service: s,
+  isDirty,
   busy,
+  confirmingStop,
   onControl,
   onRunDoctor,
+  onAskStop,
 }: {
   service: HostServiceStatus;
+  isDirty: boolean;
   busy: boolean;
+  confirmingStop: boolean;
   onControl: (action: "start" | "stop" | "restart") => Promise<void>;
   onRunDoctor: () => Promise<void>;
+  onAskStop: () => void;
 }) {
-  const primaryLabel = busy ? "Applying..." : s.installed ? "Save & Restart Service" : "Install & Start Service";
+  const saveDisabled = busy || !s.supported || (s.installed && !isDirty);
   return (
     <div className="host-action-bar">
       <div className="host-action-left">
-        <button type="submit" className="btn-primary btn-sm" disabled={busy || !s.supported}>
-          {primaryLabel}
+        <button type="submit" className="btn-primary btn-sm" disabled={saveDisabled}>
+          {primaryServiceButtonLabel(busy, s.installed)}
         </button>
         {s.installed && (
           <button
@@ -258,8 +310,8 @@ function ServiceActionBar({
           Run Doctor
         </button>
       </div>
-      {s.running && (
-        <button type="button" className="btn-danger-ghost btn-sm" disabled={busy} onClick={() => void onControl("stop")}>
+      {s.running && !confirmingStop && (
+        <button type="button" className="btn-danger-ghost btn-sm" disabled={busy} onClick={onAskStop}>
           Stop Service
         </button>
       )}
@@ -283,8 +335,17 @@ export function ServiceRelayTab({
   onRunDoctor: () => Promise<void>;
 }) {
   const { form, setForm } = useServiceFormState(snapshot);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const dirty = isServiceFormDirty(form, snapshot.service);
+  const remoteClients = Math.max(0, (snapshot.hostInfo?.activeClients ?? 0) - 1);
+
+  useEffect(() => {
+    if (!snapshot.service.running) setConfirmStop(false);
+  }, [snapshot.service.running]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (snapshot.service.installed && !dirty) return;
     void onSave({ ...form });
   };
   return (
@@ -296,7 +357,23 @@ export function ServiceRelayTab({
         isMac={snapshot.service.platform === "darwin"}
         onChange={(patch) => setForm((prev) => ({ ...prev, ...patch }))}
       />
-      <ServiceActionBar service={snapshot.service} busy={busy} onControl={onControl} onRunDoctor={onRunDoctor} />
+      <ServiceActionBar
+        service={snapshot.service}
+        isDirty={dirty}
+        busy={busy}
+        confirmingStop={confirmStop}
+        onControl={onControl}
+        onRunDoctor={onRunDoctor}
+        onAskStop={() => setConfirmStop(true)}
+      />
+      {confirmStop && (
+        <StopServiceConfirm
+          remoteClients={remoteClients}
+          busy={busy}
+          onConfirm={() => { setConfirmStop(false); void onControl("stop"); }}
+          onCancel={() => setConfirmStop(false)}
+        />
+      )}
       <DoctorChecksList report={doctor} />
     </form>
   );
