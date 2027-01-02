@@ -120,6 +120,11 @@ func newSyntheticTrustFixture(t *testing.T) trustTestFixture {
 
 func runOneHerdrAgyTask(t *testing.T, enrolled []string, req proto.TaskCreateParams) hcclient.RunParams {
 	t.Helper()
+	return runOneHerdrAgyTaskWithPolicy(t, enrolled, nil, req)
+}
+
+func runOneHerdrAgyTaskWithPolicy(t *testing.T, enrolled, autoApprove []string, req proto.TaskCreateParams) hcclient.RunParams {
+	t.Helper()
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -135,10 +140,11 @@ func runOneHerdrAgyTask(t *testing.T, enrolled []string, req proto.TaskCreatePar
 		},
 	}
 	mgr, err := NewManager(Config{
-		Dir:                     filepath.Join(dir, "tasks"),
-		Registry:                reg,
-		HerdrHost:               host,
-		AgyTrustedWorktreeRepos: enrolled,
+		Dir:                         filepath.Join(dir, "tasks"),
+		Registry:                    reg,
+		HerdrHost:                   host,
+		AgyTrustedWorktreeRepos:     enrolled,
+		AgyAutoApproveWorktreeRepos: autoApprove,
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -551,10 +557,11 @@ printf '%s\n' "$@" > "`+argsFile+`"
 printf '{"conversation_id":"conv-cli-1","status":"SUCCESS","response":"cli ok"}\n'
 `, "")
 		mgr, err := NewManager(Config{
-			Dir:                     filepath.Join(dir, "tasks"),
-			Registry:                reg,
-			HerdrHost:               &fakeHerdrHost{available: true},
-			AgyTrustedWorktreeRepos: []string{fx.ownerRepo},
+			Dir:                         filepath.Join(dir, "tasks"),
+			Registry:                    reg,
+			HerdrHost:                   &fakeHerdrHost{available: true},
+			AgyTrustedWorktreeRepos:     []string{fx.ownerRepo},
+			AgyAutoApproveWorktreeRepos: []string{fx.ownerRepo},
 		})
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
@@ -579,7 +586,7 @@ printf '{"conversation_id":"conv-cli-1","status":"SUCCESS","response":"cli ok"}\
 		if err != nil {
 			t.Fatalf("read agy argv: %v", err)
 		}
-		if strings.Contains(string(rawArgs), "--settings") || strings.Contains(string(rawArgs), "trustedWorkspaces") {
+		if strings.Contains(string(rawArgs), "--settings") || strings.Contains(string(rawArgs), "trustedWorkspaces") || strings.Contains(string(rawArgs), "--dangerously-skip-permissions") {
 			t.Fatalf("backend=cli-json must not receive --settings, got:\n%s", rawArgs)
 		}
 	})
@@ -590,10 +597,11 @@ printf '{"conversation_id":"conv-cli-1","status":"SUCCESS","response":"cli ok"}\
 		teaHost := &fakeTeaHost{}
 		herdrHost := &fakeHerdrHost{available: true}
 		mgr, err := NewManager(Config{
-			Dir:                     filepath.Join(dir, "tasks"),
-			TeaHost:                 teaHost,
-			HerdrHost:               herdrHost,
-			AgyTrustedWorktreeRepos: []string{fx.ownerRepo},
+			Dir:                         filepath.Join(dir, "tasks"),
+			TeaHost:                     teaHost,
+			HerdrHost:                   herdrHost,
+			AgyTrustedWorktreeRepos:     []string{fx.ownerRepo},
+			AgyAutoApproveWorktreeRepos: []string{fx.ownerRepo},
 		})
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
@@ -676,4 +684,41 @@ func mustJSONQuote(t *testing.T, s string) string {
 		t.Fatalf("json.Marshal(%q): %v", s, err)
 	}
 	return string(b)
+}
+
+func TestAgyHerdrAutoApproveRequiresSeparateOwnerEnrollment(t *testing.T) {
+	fx := newSyntheticTrustFixture(t)
+	trusted := []string{fx.ownerRepo}
+	approved := []string{fx.ownerRepo}
+	link := filepath.Join(fx.root, "worktree-link")
+	if err := os.Symlink(fx.wtFeature, link); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, cwd, session string
+		trusted, approve   []string
+		want               bool
+	}{
+		{"default-off", fx.wtFeature, "", trusted, nil, false},
+		{"trust-and-explicit-approval", fx.wtFeature, "", trusted, approved, true},
+		{"approval-alone", fx.wtFeature, "", nil, approved, false},
+		{"different-repo", fx.otherWT, "", []string{fx.ownerRepo, fx.otherRepo}, approved, false},
+		{"main-checkout", fx.ownerRepo, "", trusted, approved, false},
+		{"resume-conversation", fx.wtFeature, "existing-conversation", trusted, approved, false},
+		{"symlink", link, "", trusted, approved, false},
+		{"plain-dir", fx.plainDir, "", trusted, approved, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := runOneHerdrAgyTaskWithPolicy(t, tc.trusted, tc.approve, proto.TaskCreateParams{
+				Cwd: tc.cwd, SessionID: tc.session, Prompt: "verify",
+			})
+			if got := slices.Contains(params.Argv, "--dangerously-skip-permissions"); got != tc.want {
+				t.Fatalf("auto-approve flag = %v, want %v", got, tc.want)
+			}
+			if params.Line != "" {
+				t.Fatal("expected direct argv")
+			}
+		})
+	}
 }

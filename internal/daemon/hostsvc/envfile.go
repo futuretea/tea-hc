@@ -14,15 +14,16 @@ import (
 )
 
 var allowedEnvKeys = map[string]bool{
-	"TEA_RELAY_URL":            true,
-	"TEA_RELAY_AUTH_TOKEN":     true,
-	"TEA_HC_NOTIFY_WEBHOOK":    true,
-	"TEA_HC_PREVENT_SLEEP":              true,
-	"TEA_HC_NO_DESKTOP_NOTIFY":          true,
-	"TEA_HC_AGY_TRUSTED_WORKTREE_REPOS": true,
-	"HC_SOCKET":                         true,
-	"HC_SESSION":               true,
-	"PATH":                     true,
+	"TEA_RELAY_URL":                          true,
+	"TEA_RELAY_AUTH_TOKEN":                   true,
+	"TEA_HC_NOTIFY_WEBHOOK":                  true,
+	"TEA_HC_PREVENT_SLEEP":                   true,
+	"TEA_HC_NO_DESKTOP_NOTIFY":               true,
+	"TEA_HC_AGY_TRUSTED_WORKTREE_REPOS":      true,
+	"TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS": true,
+	"HC_SOCKET":                              true,
+	"HC_SESSION":                             true,
+	"PATH":                                   true,
 }
 
 // EnvMeta is the redacted metadata projection of daemon.env (never exposes secrets).
@@ -231,6 +232,7 @@ func formatEnvFile(kv map[string]string) string {
 		"TEA_HC_PREVENT_SLEEP",
 		"TEA_HC_NO_DESKTOP_NOTIFY",
 		"TEA_HC_AGY_TRUSTED_WORKTREE_REPOS",
+		"TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS",
 		"HC_SOCKET",
 		"HC_SESSION",
 		"PATH",

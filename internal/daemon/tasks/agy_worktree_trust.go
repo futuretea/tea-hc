@@ -30,25 +30,32 @@ type agySessionTrustSettings struct {
 // forged .git files, ambiguity, bare repos, or missing/failing git fail closed
 // so Agy falls back to its normal interactive workspace trust prompt.
 func resolveAgyHerdrTrustSettings(ctx context.Context, rawCwd string, enrolledRepos []string) (string, string, bool) {
+	cwd, _, settings, ok := resolveAgyHerdrWorktree(ctx, rawCwd, enrolledRepos)
+	return cwd, settings, ok
+}
+
+// resolveAgyHerdrWorktree returns the verified canonical repository identity from
+// the same authoritative membership check, so startup policy need not guess it.
+func resolveAgyHerdrWorktree(ctx context.Context, rawCwd string, enrolledRepos []string) (string, string, string, bool) {
 	if len(enrolledRepos) == 0 {
-		return "", "", false
+		return "", "", "", false
 	}
 	canonicalCwd, ok := canonicalStrictDir(rawCwd)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	repoRoot, expectedGitDir, ok := resolveCandidateRepoAndGitDir(canonicalCwd)
 	if !ok || !isEnrolledRepoRoot(repoRoot, enrolledRepos) {
-		return "", "", false
+		return "", "", "", false
 	}
 	if !verifyAuthoritativeGitMembership(ctx, repoRoot, canonicalCwd, expectedGitDir) {
-		return "", "", false
+		return "", "", "", false
 	}
 	settingsJSON, ok := marshalAgyTrustedWorkspaceSettings(canonicalCwd)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
-	return canonicalCwd, settingsJSON, true
+	return canonicalCwd, repoRoot, settingsJSON, true
 }
 
 func marshalAgyTrustedWorkspaceSettings(canonicalCwd string) (string, bool) {

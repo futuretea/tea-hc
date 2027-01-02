@@ -41,24 +41,26 @@ type AccessScope struct {
 
 // Config configures the persistent async Task Manager.
 type Config struct {
-	Dir                     string
-	Registry                *agents.Registry
-	TeaHost                 TeaHost
-	HerdrHost               HerdrHost
-	AgyTrustedWorktreeRepos []string
-	OnUpsert                func(summary proto.TaskSummary)
-	OnRemoved               func(taskID, tokenID, cwd string)
+	Dir                         string
+	Registry                    *agents.Registry
+	TeaHost                     TeaHost
+	HerdrHost                   HerdrHost
+	AgyTrustedWorktreeRepos     []string
+	AgyAutoApproveWorktreeRepos []string
+	OnUpsert                    func(summary proto.TaskSummary)
+	OnRemoved                   func(taskID, tokenID, cwd string)
 }
 
 // Manager persists and executes asynchronous coding-agent tasks decoupled from RPC connections.
 type Manager struct {
-	store                   *taskStore
-	registry                *agents.Registry
-	teaHost                 TeaHost
-	herdrHost               HerdrHost
-	agyTrustedWorktreeRepos []string
-	onUpsert                func(proto.TaskSummary)
-	onRemoved               func(taskID, tokenID, cwd string)
+	store                       *taskStore
+	registry                    *agents.Registry
+	teaHost                     TeaHost
+	herdrHost                   HerdrHost
+	agyTrustedWorktreeRepos     []string
+	agyAutoApproveWorktreeRepos []string
+	onUpsert                    func(proto.TaskSummary)
+	onRemoved                   func(taskID, tokenID, cwd string)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -87,22 +89,23 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		store:                   store,
-		registry:                cfg.Registry,
-		teaHost:                 cfg.TeaHost,
-		herdrHost:               cfg.HerdrHost,
-		agyTrustedWorktreeRepos: append([]string(nil), cfg.AgyTrustedWorktreeRepos...),
-		onUpsert:                cfg.OnUpsert,
-		onRemoved:               cfg.OnRemoved,
-		ctx:          ctx,
-		cancel:       cancel,
-		tasks:        make(map[string]*taskRecord, len(loaded)),
-		cancels:      make(map[string]context.CancelFunc),
-		userCanceled: make(map[string]bool),
-		waiters:      make(map[string][]chan struct{}),
-		teaTasks:     make(map[string]*teaTaskState),
-		herdrByTask:  make(map[string]*herdrTaskState),
-		herdrByAddr:  make(map[string]*herdrTaskState),
+		store:                       store,
+		registry:                    cfg.Registry,
+		teaHost:                     cfg.TeaHost,
+		herdrHost:                   cfg.HerdrHost,
+		agyTrustedWorktreeRepos:     append([]string(nil), cfg.AgyTrustedWorktreeRepos...),
+		agyAutoApproveWorktreeRepos: append([]string(nil), cfg.AgyAutoApproveWorktreeRepos...),
+		onUpsert:                    cfg.OnUpsert,
+		onRemoved:                   cfg.OnRemoved,
+		ctx:                         ctx,
+		cancel:                      cancel,
+		tasks:                       make(map[string]*taskRecord, len(loaded)),
+		cancels:                     make(map[string]context.CancelFunc),
+		userCanceled:                make(map[string]bool),
+		waiters:                     make(map[string][]chan struct{}),
+		teaTasks:                    make(map[string]*teaTaskState),
+		herdrByTask:                 make(map[string]*herdrTaskState),
+		herdrByAddr:                 make(map[string]*herdrTaskState),
 	}
 	if recovered := m.loadAndRecoverInterrupted(loaded); recovered {
 		if err := m.saveLocked(); err != nil {
