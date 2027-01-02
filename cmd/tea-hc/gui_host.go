@@ -36,6 +36,12 @@ type ConfigureLocalHostInput struct {
 	DesktopNotify   bool   `json:"desktopNotify"`
 }
 
+// CreateAgentTokenRequest carries scoped token parameters plus an optional prompt host alias.
+type CreateAgentTokenRequest struct {
+	proto.TokenCreateParams
+	HostAlias string `json:"hostAlias,omitempty"`
+}
+
 // CreateAgentTokenCopyResult reports token creation and clipboard status without exposing any secret to WebView.
 type CreateAgentTokenCopyResult struct {
 	Token   proto.TokenSummary `json:"token"`
@@ -249,7 +255,7 @@ func (a *DesktopAPI) ListLocalTokens(ctx context.Context) ([]proto.TokenSummary,
 
 // CreateAgentTokenAndCopy mints a scoped token and copies the onboarding prompt to the OS clipboard in Go.
 // Neither the pairing URI nor the token secret is ever returned to the WebView.
-func (a *DesktopAPI) CreateAgentTokenAndCopy(ctx context.Context, params proto.TokenCreateParams) (CreateAgentTokenCopyResult, error) {
+func (a *DesktopAPI) CreateAgentTokenAndCopy(ctx context.Context, req CreateAgentTokenRequest) (CreateAgentTokenCopyResult, error) {
 	svcSt, err := hostsvc.Status(a.daemonEnvPath, a.daemonStatePath)
 	if err != nil {
 		return CreateAgentTokenCopyResult{}, err
@@ -261,18 +267,27 @@ func (a *DesktopAPI) CreateAgentTokenAndCopy(ctx context.Context, params proto.T
 	if err := cli.CheckClipboardAvailable(); err != nil {
 		return CreateAgentTokenCopyResult{}, err
 	}
-	res, offline, err := a.createLocalToken(ctx, params, relayURL)
+	res, offline, err := a.createLocalToken(ctx, req.TokenCreateParams, relayURL)
 	if err != nil {
 		return CreateAgentTokenCopyResult{}, err
 	}
-	prompt, err := cli.FormatAgentOnboardingPrompt(res)
+	alias := strings.TrimSpace(req.HostAlias)
+	if alias == "" {
+		alias = cli.DefaultHostAlias()
+	} else {
+		alias = cli.SanitizeHostAlias(alias)
+	}
+	prompt, err := cli.FormatAgentOnboardingPrompt(res, cli.PromptOptions{
+		HostAlias:  alias,
+		MinVersion: appVersion,
+	})
 	if err != nil {
 		return CreateAgentTokenCopyResult{}, fmt.Errorf("token %s created, but prompt failed: %w", res.Token.ID, err)
 	}
 	if err := cli.CopyToClipboard(prompt); err != nil {
 		return CreateAgentTokenCopyResult{}, fmt.Errorf("token %s created, but clipboard copy failed: %w", res.Token.ID, err)
 	}
-	msg := fmt.Sprintf("Copied onboarding prompt for %q to clipboard. Paste it into ChatGPT or your AI Agent.", res.Token.Label)
+	msg := fmt.Sprintf("Copied onboarding prompt for %q (host alias %q) to clipboard. Paste it into ChatGPT or your AI Agent.", res.Token.Label, alias)
 	if offline {
 		msg += " Start the host service so remote agents can connect."
 	}

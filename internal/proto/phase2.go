@@ -2,25 +2,32 @@ package proto
 
 // TokenCreateParams creates a named scoped pairing token on the daemon (admin-only).
 type TokenCreateParams struct {
-	Label        string   `json:"label"`
-	Role         string   `json:"role"` // "readonly" | "agent" | "admin"
-	AllowedRoots []string `json:"allowedRoots,omitempty"`
-	AllowExec    bool     `json:"allowExec,omitempty"`
-	AllowApprove bool     `json:"allowApprove,omitempty"`
-	TTLSeconds   int64    `json:"ttlSeconds,omitempty"`
+	Label         string   `json:"label"`
+	Role          string   `json:"role"` // "readonly" | "agent" | "admin"
+	AllowedRoots  []string `json:"allowedRoots,omitempty"`
+	AllowExec     bool     `json:"allowExec,omitempty"`
+	AllowTerminal *bool    `json:"allowTerminal,omitempty"`
+	AllowWrite    *bool    `json:"allowWrite,omitempty"`
+	AllowAgent    *bool    `json:"allowAgent,omitempty"`
+	AllowApprove  bool     `json:"allowApprove,omitempty"`
+	TTLSeconds    int64    `json:"ttlSeconds,omitempty"`
 }
 
 // TokenSummary is the redacted projection of a scoped token (never contains connectCode).
 type TokenSummary struct {
-	ID           string   `json:"id"`
-	Label        string   `json:"label"`
-	Role         string   `json:"role"`
-	AllowedRoots []string `json:"allowedRoots,omitempty"`
-	AllowExec    bool     `json:"allowExec"`
-	AllowApprove bool     `json:"allowApprove"`
-	CreatedAt    string   `json:"createdAt"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
-	Expired      bool     `json:"expired,omitempty"`
+	ID            string   `json:"id"`
+	Label         string   `json:"label"`
+	Role          string   `json:"role"`
+	AllowedRoots  []string `json:"allowedRoots,omitempty"`
+	AllowExec     bool     `json:"allowExec"`
+	AllowTerminal bool     `json:"allowTerminal"`
+	AllowWrite    bool     `json:"allowWrite"`
+	AllowAgent    bool     `json:"allowAgent"`
+	AllowApprove  bool     `json:"allowApprove"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	CreatedAt     string   `json:"createdAt"`
+	ExpiresAt     string   `json:"expiresAt,omitempty"`
+	Expired       bool     `json:"expired,omitempty"`
 }
 
 // TokenCreateResult returns the created token metadata and its one-time pairing URI.

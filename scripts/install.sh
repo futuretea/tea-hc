@@ -4,6 +4,47 @@ set -eu
 REPO="${TEA_HC_REPO:-futuretea/tea-hc}"
 VERSION="${TEA_HC_VERSION:-latest}"
 VARIANT="${TEA_HC_VARIANT:-headless}"
+MIN_VERSION="${TEA_HC_MIN_VERSION:-}"
+AUTO_RESTART="${TEA_HC_AUTO_RESTART:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --restart)
+      AUTO_RESTART="1"
+      shift
+      ;;
+    --min-version)
+      if [ "$#" -lt 2 ]; then
+        echo "tea-hc install: --min-version requires a version value" >&2
+        exit 1
+      fi
+      MIN_VERSION="$2"
+      shift 2
+      ;;
+    --min-version=*)
+      MIN_VERSION="${1#--min-version=}"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+ver_lt() {
+  awk -v a="$1" -v b="$2" 'BEGIN{
+    sub(/^[vV]/, "", a); sub(/^[vV]/, "", b);
+    pa = (index(a, "-") > 0); pb = (index(b, "-") > 0);
+    sub(/-.*/, "", a); sub(/-.*/, "", b);
+    split(a, x, "."); split(b, y, ".");
+    for (i = 1; i <= 3; i++) {
+      if (x[i]+0 < y[i]+0) exit 0;
+      if (x[i]+0 > y[i]+0) exit 1;
+    }
+    if (pa && !pb) exit 0;
+    exit 1;
+  }'
+}
 
 case "$VARIANT" in
   headless|desktop) ;;
@@ -103,6 +144,23 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
+TARGET_PATH="${INSTALL_DIR}/tea-hc"
+if [ -n "$MIN_VERSION" ]; then
+  case "$MIN_VERSION" in
+    v*[!0-9.]*|*[!v0-9.]*)
+      echo "tea-hc install: invalid --min-version ${MIN_VERSION} (expected semver like 0.4.0)" >&2
+      exit 1
+      ;;
+  esac
+  if [ -x "$TARGET_PATH" ] && [ ! -d "$TARGET_PATH" ] && [ ! -L "$TARGET_PATH" ]; then
+    CUR_VER="$("$TARGET_PATH" version --json 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v*\([^"]*\)".*/\1/p' || true)"
+    if [ -n "$CUR_VER" ] && ! ver_lt "$CUR_VER" "$MIN_VERSION"; then
+      echo "tea-hc ${CUR_VER} at ${TARGET_PATH} already satisfies >= ${MIN_VERSION}" >&2
+      exit 0
+    fi
+  fi
+fi
+
 TMPDIR_WORK="$(mktemp -d)"
 STAGE_TMP=""
 cleanup() {
@@ -130,6 +188,7 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "tea-hc install: checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})" >&2
   exit 1
 fi
+echo "Verified SHA-256 checksum for ${ASSET}" >&2
 
 mkdir -p "$INSTALL_DIR"
 TARGET_PATH="${INSTALL_DIR}/tea-hc"
@@ -147,13 +206,6 @@ STAGE_TMP=""
 
 echo "Installed tea-hc to ${TARGET_PATH}" >&2
 "${TARGET_PATH}" version >&2 || true
-
-AUTO_RESTART="${TEA_HC_AUTO_RESTART:-0}"
-for arg in "$@"; do
-  if [ "$arg" = "--restart" ]; then
-    AUTO_RESTART="1"
-  fi
-done
 
 if "${TARGET_PATH}" daemon status --json 2>/dev/null | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then
   if [ "$AUTO_RESTART" = "1" ]; then

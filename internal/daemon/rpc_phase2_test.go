@@ -21,6 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/agents"
 	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/daemon/fileops"
 	"github.com/futuretea/tea-hc/internal/hcclient"
@@ -134,7 +135,8 @@ func TestDaemonScopedTokensPolicyRevocationFileTransferAndAudit(t *testing.T) {
 		t.Fatalf("unexpected scoped host.info (expected 1 visible terminal in allowedDir): %+v", info)
 	}
 
-	// 2. Policy enforcement: host.exec, interaction.respond, token.list, outside read, and killing pre-existing terminal are all forbidden.
+	// 2. Policy enforcement: host.exec, shell terminal creation/control (--no-exec closes shell escape!),
+	// interaction.respond, token.list, outside read, and killing pre-existing terminal are all forbidden.
 	assertForbidden := func(method string, params any) {
 		t.Helper()
 		_, err := agentClient.Request(ctx, method, params)
@@ -144,20 +146,17 @@ func TestDaemonScopedTokensPolicyRevocationFileTransferAndAudit(t *testing.T) {
 		}
 	}
 	assertForbidden("host.exec", proto.HostExecParams{Argv: []string{"uname"}, Cwd: allowedDir})
+	assertForbidden("session.create", proto.SessionCreateParams{Kind: "shell", Cwd: allowedDir})
+	assertForbidden("terminal.send", proto.TerminalSendParams{SessionID: "hc:pre", Text: "echo hi"})
+	assertForbidden("terminal.keys", proto.TerminalKeysParams{SessionID: "hc:pre", Keys: []string{"enter"}})
+	assertForbidden("terminal.attach", proto.TerminalAttachParams{SessionID: "hc:pre", Cols: 80, Rows: 24})
 	assertForbidden("interaction.respond", proto.InteractionRespondParams{SessionID: "hc:pre", RequestID: "r1", Response: json.RawMessage(`{"approved":true}`)})
 	assertForbidden("token.list", nil)
 	assertForbidden("terminal.read", proto.TerminalReadParams{SessionID: "hc:ext"})
 	assertForbidden("session.kill", proto.SessionIDParams{SessionID: "hc:pre"})
 	assertForbidden("file.stat", proto.FileStatParams{Path: filepath.Join(outsideDir, "secret.txt")})
 
-	// 3. Agent can create & kill its OWN terminal inside allowedDir, and transfer chunked files inside allowedDir.
-	if _, err := agentClient.Request(ctx, "session.create", proto.SessionCreateParams{Kind: "shell", Cwd: allowedDir}); err != nil {
-		t.Fatalf("agent session.create inside allowedDir: %v", err)
-	}
-	if _, err := agentClient.Request(ctx, "session.kill", proto.SessionIDParams{SessionID: "hc:t9"}); err != nil {
-		t.Fatalf("agent session.kill own terminal: %v", err)
-	}
-
+	// 3. Agent with allowExec=false still allows file transfer inside allowedDir (when write not disabled).
 	data := bytes.Repeat([]byte("chunk-data-0123456789\n"), 40000)
 	sum := sha256.Sum256(data)
 	wantSHA := hex.EncodeToString(sum[:])
@@ -768,5 +767,138 @@ func TestAuditRecentAndActiveClientsAdminOnly(t *testing.T) {
 	var re *hostclient.RPCError
 	if !errors.As(err, &re) || re.Code != "forbidden" {
 		t.Fatalf("expected forbidden for agent audit.recent, got %v", err)
+	}
+}
+
+type stubAgentAdapter struct {
+	name string
+}
+
+func (s stubAgentAdapter) Name() string           { return s.name }
+func (s stubAgentAdapter) Protocol() string       { return "cli-json" }
+func (s stubAgentAdapter) SupportsSession() bool  { return true }
+func (s stubAgentAdapter) SupportsApproval() bool { return false }
+func (s stubAgentAdapter) Available() bool        { return true }
+func (s stubAgentAdapter) Run(_ context.Context, req proto.AgentAskParams) (proto.AgentAskResult, error) {
+	return proto.AgentAskResult{
+		Agent:     s.name,
+		Status:    "settled",
+		SessionID: "stub-sess-1",
+		Reply:     "reply:" + req.Prompt + "@" + req.Cwd,
+		Kept:      true,
+		Protocol:  "cli-json",
+	}, nil
+}
+
+func TestDaemonFineGrainedCapabilitiesAndAgentAsk(t *testing.T) {
+	dir := shortTempDir(t)
+	allowedDir := filepath.Join(dir, "work")
+	outsideDir := filepath.Join(dir, "outside")
+	_ = os.MkdirAll(allowedDir, 0o700)
+	_ = os.MkdirAll(outsideDir, 0o700)
+	_ = os.WriteFile(filepath.Join(allowedDir, "hello.txt"), []byte("hello"), 0o600)
+
+	fakeHC := &fakeHCBackend{
+		terms: []hcclient.Terminal{{Address: "pre", Title: "existing", Cwd: allowedDir, Cols: 80, Rows: 24}},
+	}
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      fakeHC,
+		AgentRegistry:  agents.NewRegistry(stubAgentAdapter{name: "codex"}),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	dialToken := func(connectCode string) *hostclient.Client {
+		t.Helper()
+		c, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+			ID:          "tok",
+			LocalURL:    d.LocalURL() + "?room=" + mustRoutingToken(t, connectCode),
+			ConnectCode: connectCode,
+			IsLocal:     true,
+		}, hostclient.ClientOptions{})
+		if err != nil {
+			t.Fatalf("dial token: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	assertForbid := func(c *hostclient.Client, method string, params any) {
+		t.Helper()
+		_, err := c.Request(ctx, method, params)
+		var re *hostclient.RPCError
+		if !errors.As(err, &re) || re.Code != "forbidden" {
+			t.Fatalf("expected forbidden for %s, got %v", method, err)
+		}
+	}
+
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID: "local", LocalURL: d.LocalURL(), ConnectCode: d.StateSnapshot().ConnectCode, IsLocal: true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial admin: %v", err)
+	}
+	defer adminClient.Close()
+
+	// 1. True readonly token blocks all mutations, exec, terminal control, and agent delegation.
+	if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "ro", Role: daemon.RoleReadOnly, AllowedRoots: []string{allowedDir},
+	}); err != nil {
+		t.Fatalf("create readonly: %v", err)
+	}
+	roClient := dialToken(d.StateSnapshot().Tokens[0].ConnectCode)
+	if _, err := roClient.Request(ctx, "file.stat", proto.FileStatParams{Path: filepath.Join(allowedDir, "hello.txt")}); err != nil {
+		t.Fatalf("readonly file.stat allowed: %v", err)
+	}
+	assertForbid(roClient, "file.put", proto.FilePutParams{Path: filepath.Join(allowedDir, "x.txt"), DataBase64: base64.StdEncoding.EncodeToString([]byte("x")), Final: true})
+	assertForbid(roClient, "host.exec", proto.HostExecParams{Argv: []string{"true"}, Cwd: allowedDir})
+	assertForbid(roClient, "session.create", proto.SessionCreateParams{Kind: "shell", Cwd: allowedDir})
+	assertForbid(roClient, "session.create", proto.SessionCreateParams{Kind: "tea", Cwd: allowedDir})
+	assertForbid(roClient, "agent.ask", proto.AgentAskParams{Agent: "codex", Prompt: "hi", Cwd: allowedDir})
+
+	// 2. Agent with --no-write and --no-agent allows exec+terminal but blocks file.put & agent.ask.
+	no := false
+	yes := true
+	if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "exec-only", Role: daemon.RoleAgent, AllowedRoots: []string{allowedDir},
+		AllowExec: true, AllowTerminal: &yes, AllowWrite: &no, AllowAgent: &no,
+	}); err != nil {
+		t.Fatalf("create exec-only: %v", err)
+	}
+	execClient := dialToken(d.StateSnapshot().Tokens[1].ConnectCode)
+	assertForbid(execClient, "file.put", proto.FilePutParams{Path: filepath.Join(allowedDir, "x.txt"), DataBase64: base64.StdEncoding.EncodeToString([]byte("x")), Final: true})
+	assertForbid(execClient, "agent.ask", proto.AgentAskParams{Agent: "codex", Prompt: "hi", Cwd: allowedDir})
+	assertForbid(execClient, "session.create", proto.SessionCreateParams{Kind: "tea", Cwd: allowedDir})
+	if _, err := execClient.Request(ctx, "session.create", proto.SessionCreateParams{Kind: "shell", Cwd: allowedDir}); err != nil {
+		t.Fatalf("exec-only shell session.create: %v", err)
+	}
+	if _, err := execClient.Request(ctx, "session.kill", proto.SessionIDParams{SessionID: "hc:t9"}); err != nil {
+		t.Fatalf("exec-only session.kill own terminal: %v", err)
+	}
+
+	// 3. Agent with allowAgent=true can call agent.ask inside allowedDir but NOT outsideDir.
+	if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "agent-only", Role: daemon.RoleAgent, AllowedRoots: []string{allowedDir},
+		AllowExec: false, AllowWrite: &no, AllowAgent: &yes,
+	}); err != nil {
+		t.Fatalf("create agent-only: %v", err)
+	}
+	agClient := dialToken(d.StateSnapshot().Tokens[2].ConnectCode)
+	assertForbid(agClient, "agent.ask", proto.AgentAskParams{Agent: "codex", Prompt: "hi", Cwd: outsideDir})
+	rawAsk, err := agClient.Request(ctx, "agent.ask", proto.AgentAskParams{Agent: "codex", Prompt: "review", Cwd: allowedDir})
+	if err != nil {
+		t.Fatalf("agent.ask inside allowedDir: %v", err)
+	}
+	var askRes proto.AgentAskResult
+	if err := json.Unmarshal(rawAsk, &askRes); err != nil || askRes.Status != "settled" || askRes.SessionID != "stub-sess-1" || !strings.Contains(askRes.Reply, "reply:review@") {
+		t.Fatalf("unexpected agent.ask result: %s", rawAsk)
 	}
 }

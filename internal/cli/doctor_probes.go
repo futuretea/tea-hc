@@ -155,9 +155,23 @@ func probeE2EHostInfo(ctx context.Context, g globalOpts, prof hostclient.HostPro
 	checks := []doctorCheck{{
 		Name:   "e2e_connect",
 		Status: "pass",
-		Detail: fmt.Sprintf("host=%s transport=%s terminals=%d tea=%d", info.Hostname, st.Transport, info.TerminalCount, info.TeaCount),
+		Detail: fmt.Sprintf("host=%s transport=%s role=%s terminals=%d tea=%d", info.Hostname, st.Transport, firstNonEmpty(info.Role, "admin"), info.TerminalCount, info.TeaCount),
 		RTTMs:  st.RTTMs,
 	}}
+	if len(info.Capabilities) > 0 {
+		checks = append(checks, doctorCheck{
+			Name:   "permissions",
+			Status: "info",
+			Detail: fmt.Sprintf("caps=%s roots=%s", strings.Join(info.Capabilities, ","), formatTokenRoots(info.AllowedRoots)),
+		})
+	}
+	if names := availableAgentNames(info.AvailableAgents); len(names) > 0 {
+		checks = append(checks, doctorCheck{
+			Name:   "remote_agents",
+			Status: "info",
+			Detail: "available=" + strings.Join(names, ","),
+		})
+	}
 	if info.HCConnected {
 		checks = append(checks, doctorCheck{Name: "remote_hc", Status: "pass", Detail: "herdr-core connected on remote host"})
 	} else {

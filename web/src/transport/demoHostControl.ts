@@ -81,14 +81,29 @@ function applyDemoHostConfig(prev: LocalHostServiceSnapshot, input: ConfigureLoc
   };
 }
 
+function resolveDemoTokenCaps(input: CreateAgentTokenInput) {
+  if (input.role === "readonly") {
+    return { allowExec: false, allowTerminal: false, allowWrite: false, allowAgent: false, allowApprove: false };
+  }
+  if (input.role === "admin") {
+    return { allowExec: true, allowTerminal: true, allowWrite: true, allowAgent: true, allowApprove: true };
+  }
+  return {
+    allowExec: input.allowExec,
+    allowTerminal: input.allowTerminal ?? input.allowExec,
+    allowWrite: input.allowWrite ?? true,
+    allowAgent: input.allowAgent ?? true,
+    allowApprove: input.allowApprove,
+  };
+}
+
 function makeDemoToken(input: CreateAgentTokenInput): TokenSummary {
   return {
     id: `tok_${Math.random().toString(16).slice(2, 8)}`,
     label: input.label.trim() || "agent",
     role: input.role,
     allowedRoots: input.allowedRoots,
-    allowExec: input.allowExec,
-    allowApprove: input.allowApprove,
+    ...resolveDemoTokenCaps(input),
     createdAt: new Date().toISOString(),
     ...(input.ttlSeconds ? { expiresAt: new Date(Date.now() + input.ttlSeconds * 1000).toISOString() } : {}),
   };
@@ -140,7 +155,12 @@ export function createDemoHostControl(): LocalHostControlAPI {
     createAgentTokenAndCopy: async (input) => {
       const created = makeDemoToken(input);
       tokens = [created, ...tokens];
-      return { token: created, copied: true, message: `Copied onboarding prompt for "${created.label}" to clipboard. Paste it into ChatGPT or your AI Agent.` };
+      const alias = input.hostAlias?.trim() || "dev-macbook";
+      return {
+        token: created,
+        copied: true,
+        message: `Copied onboarding prompt for "${created.label}" (host alias "${alias}") to clipboard. Paste it into ChatGPT or your AI Agent.`,
+      };
     },
     copyDevicePairingURI: async (rotate) => ({
       copied: true,

@@ -389,7 +389,7 @@ func buildRespondPayloadForSpec(spec pendingInteractionSpec, o respondOpts) (jso
 		if o.cancelAct {
 			return json.RawMessage(`{"kind":"cancelled"}`), ExitOK, nil
 		}
-		return nil, ExitUsage, fmt.Errorf("question interaction only supports --cancel or --response-json")
+		return nil, ExitUsage, fmt.Errorf(`question interaction only supports --cancel or --response-json '{"kind":"submitted","answers":[{"questionId":"...","selectedOptionIds":["..."]}]}'`)
 	default:
 		return nil, ExitError, fmt.Errorf("unsupported pending interaction kind %q", spec.Kind)
 	}

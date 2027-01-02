@@ -162,3 +162,47 @@ func TestDoctorClientModePassAuthFailAndRedaction(t *testing.T) {
 		t.Fatalf("client doctor auth failure leaked secret: out=%q err=%q", out, errStr)
 	}
 }
+
+func TestDoctorAutoClientModeAndMultiHost(t *testing.T) {
+	hc := &cliTestHC{
+		terms: []hcclient.Terminal{{Address: "work", Title: "bash", Cwd: "/repo", Cols: 80, Rows: 24}},
+	}
+	d, _ := startTestDaemon(t, hc)
+	relayWS := startFakeHealthzServer(t, http.StatusOK, true)
+	goodCode, _ := e2e.DecodeConnectCode(d.StateSnapshot().ConnectCode)
+	uri1, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: relayWS, LANURL: d.LocalURL(), ConnectCode: goodCode})
+	code2, _ := e2e.GenerateConnectCode()
+	uri2, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: relayWS, ConnectCode: code2})
+
+	profilesPath := filepath.Join(t.TempDir(), "hosts.json")
+	noDaemon := filepath.Join(t.TempDir(), "nonexistent-daemon.json")
+	baseIO := cli.IO{DaemonStatePath: noDaemon, ProfilesPath: profilesPath}
+
+	// Add 1 remote host: pure client machine with no daemon.json should auto-run client doctor!
+	add1 := baseIO
+	add1.Stdin = strings.NewReader(uri1)
+	if c, _, errStr := runCLI([]string{"host", "add", "dev-mac", "--uri-stdin"}, add1); c != 0 {
+		t.Fatalf("host add dev-mac: code=%d err=%q", c, errStr)
+	}
+	code, out, errStr := runCLI([]string{"doctor", "--json"}, baseIO)
+	if code != cli.ExitOK || !strings.Contains(out, `"mode":"client"`) || !strings.Contains(out, `"ok":true`) {
+		t.Fatalf("expected auto client doctor PASS for single saved host, got code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// Add 2nd remote host: doctor without --host must stay in client mode and list aliases (ExitUsage).
+	add2 := baseIO
+	add2.Stdin = strings.NewReader(uri2)
+	if c, _, errStr := runCLI([]string{"host", "add", "gpu-box", "--uri-stdin"}, add2); c != 0 {
+		t.Fatalf("host add gpu-box: code=%d err=%q", c, errStr)
+	}
+	code, out, _ = runCLI([]string{"doctor", "--json"}, baseIO)
+	if code != cli.ExitUsage || !strings.Contains(out, `"mode":"client"`) || !strings.Contains(out, "dev-mac") || !strings.Contains(out, "gpu-box") {
+		t.Fatalf("expected multi-host client doctor ExitUsage listing aliases, got code=%d out=%q", code, out)
+	}
+
+	// Explicit --local forces host mode even when remote hosts are saved.
+	code, out, _ = runCLI([]string{"doctor", "--local", "--hc-sock", filepath.Join(t.TempDir(), "none.sock"), "--json"}, baseIO)
+	if !strings.Contains(out, `"mode":"host"`) {
+		t.Fatalf("expected --local to force host doctor mode, got code=%d out=%q", code, out)
+	}
+}

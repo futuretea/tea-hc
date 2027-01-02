@@ -84,6 +84,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 	handlers := map[string]rpcHandler{
 		"host.info":            d.rpcHostInfo,
 		"host.exec":            d.rpcHostExec,
+		"agent.ask":            d.rpcAgentAsk,
 		"sessions.list":        d.rpcSessionsList,
 		"session.create":       d.rpcSessionCreate,
 		"session.kill":         d.rpcSessionKill,
@@ -132,17 +133,18 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 		d.clientsMu.RUnlock()
 	}
 	return proto.HostInfo{
-		HostID:        d.state.HostID,
-		Hostname:      d.hostname,
-		HCConnected:   d.hcOnline.Load(),
-		TeaCount:      teaCount,
-		TerminalCount: len(items),
-		ActiveClients: activeClients,
-		Version:       daemonVersion,
-		Role:          cs.policy.Role,
-		TokenID:       cs.policy.TokenID,
-		Capabilities:  cs.policy.Capabilities(),
-		AllowedRoots:  append([]string(nil), cs.policy.AllowedRoots...),
+		HostID:          d.state.HostID,
+		Hostname:        d.hostname,
+		HCConnected:     d.hcOnline.Load(),
+		TeaCount:        teaCount,
+		TerminalCount:   len(items),
+		ActiveClients:   activeClients,
+		Version:         d.opts.Version,
+		Role:            cs.policy.Role,
+		TokenID:         cs.policy.TokenID,
+		Capabilities:    cs.policy.Capabilities(),
+		AllowedRoots:    append([]string(nil), cs.policy.AllowedRoots...),
+		AvailableAgents: d.agents.Capabilities(),
 	}, nil, nil
 }
 

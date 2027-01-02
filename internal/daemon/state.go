@@ -26,15 +26,47 @@ var ErrSymlinkRefused = errors.New("daemon: refusing to read or write through sy
 
 // ScopedToken stores one named, revocable, role-scoped pairing credential in daemon.json.
 type ScopedToken struct {
-	ID           string   `json:"id"`
-	Label        string   `json:"label"`
-	ConnectCode  string   `json:"connectCode"`
-	Role         string   `json:"role"` // "readonly" | "agent" | "admin"
-	AllowedRoots []string `json:"allowedRoots,omitempty"`
-	AllowExec    bool     `json:"allowExec,omitempty"`
-	AllowApprove bool     `json:"allowApprove,omitempty"`
-	CreatedAt    string   `json:"createdAt"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	ID            string   `json:"id"`
+	Label         string   `json:"label"`
+	ConnectCode   string   `json:"connectCode"`
+	Role          string   `json:"role"` // "readonly" | "agent" | "admin"
+	AllowedRoots  []string `json:"allowedRoots,omitempty"`
+	AllowExec     bool     `json:"allowExec,omitempty"`
+	AllowTerminal *bool    `json:"allowTerminal,omitempty"`
+	AllowWrite    *bool    `json:"allowWrite,omitempty"`
+	AllowAgent    *bool    `json:"allowAgent,omitempty"`
+	AllowApprove  bool     `json:"allowApprove,omitempty"`
+	CreatedAt     string   `json:"createdAt"`
+	ExpiresAt     string   `json:"expiresAt,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func derefBool(p *bool, fallback bool) bool {
+	if p != nil {
+		return *p
+	}
+	return fallback
+}
+
+type resolvedTokenCaps struct {
+	AllowExec, AllowTerminal, AllowWrite, AllowAgent, AllowApprove bool
+}
+
+func resolveTokenCaps(role string, allowExec, allowApprove bool, allowTerminal, allowWrite, allowAgent *bool) resolvedTokenCaps {
+	if role == RoleReadOnly {
+		return resolvedTokenCaps{}
+	}
+	if role == RoleAdmin {
+		return resolvedTokenCaps{true, true, true, true, true}
+	}
+	return resolvedTokenCaps{
+		AllowExec:     allowExec,
+		AllowTerminal: derefBool(allowTerminal, allowExec),
+		AllowWrite:    derefBool(allowWrite, true),
+		AllowAgent:    derefBool(allowAgent, true),
+		AllowApprove:  allowApprove,
+	}
 }
 
 // IsExpired reports whether this token has passed its ExpiresAt (fail-closed on malformed ExpiresAt).
@@ -65,16 +97,21 @@ func PruneExpiredTokens(tokens []ScopedToken, now time.Time) ([]ScopedToken, []s
 
 // Summary returns the redacted public projection of a ScopedToken (no connectCode).
 func (t ScopedToken) Summary(now time.Time) proto.TokenSummary {
+	pol := PolicyFromScopedToken(t, false)
 	return proto.TokenSummary{
-		ID:           t.ID,
-		Label:        t.Label,
-		Role:         t.Role,
-		AllowedRoots: append([]string(nil), t.AllowedRoots...),
-		AllowExec:    t.AllowExec,
-		AllowApprove: t.AllowApprove,
-		CreatedAt:    t.CreatedAt,
-		ExpiresAt:    t.ExpiresAt,
-		Expired:      t.IsExpired(now),
+		ID:            t.ID,
+		Label:         t.Label,
+		Role:          t.Role,
+		AllowedRoots:  append([]string(nil), t.AllowedRoots...),
+		AllowExec:     pol.AllowExec,
+		AllowTerminal: pol.AllowTerminal,
+		AllowWrite:    pol.AllowWrite,
+		AllowAgent:    pol.AllowAgent,
+		AllowApprove:  pol.AllowApprove,
+		Capabilities:  pol.Capabilities(),
+		CreatedAt:     t.CreatedAt,
+		ExpiresAt:     t.ExpiresAt,
+		Expired:       t.IsExpired(now),
 	}
 }
 
@@ -334,15 +371,19 @@ func newScopedTokenRecord(label, role string, roots []string, p proto.TokenCreat
 	if _, err := rand.Read(idBytes[:]); err != nil {
 		return ScopedToken{}, err
 	}
+	caps := resolveTokenCaps(role, p.AllowExec, p.AllowApprove, p.AllowTerminal, p.AllowWrite, p.AllowAgent)
 	tok := ScopedToken{
-		ID:           "tok-" + hex.EncodeToString(idBytes[:]),
-		Label:        label,
-		ConnectCode:  code,
-		Role:         role,
-		AllowedRoots: roots,
-		AllowExec:    role == RoleAdmin || (role == RoleAgent && p.AllowExec),
-		AllowApprove: role == RoleAdmin || (role == RoleAgent && p.AllowApprove),
-		CreatedAt:    now.UTC().Format(time.RFC3339),
+		ID:            "tok-" + hex.EncodeToString(idBytes[:]),
+		Label:         label,
+		ConnectCode:   code,
+		Role:          role,
+		AllowedRoots:  roots,
+		AllowExec:     caps.AllowExec,
+		AllowTerminal: boolPtr(caps.AllowTerminal),
+		AllowWrite:    boolPtr(caps.AllowWrite),
+		AllowAgent:    boolPtr(caps.AllowAgent),
+		AllowApprove:  caps.AllowApprove,
+		CreatedAt:     now.UTC().Format(time.RFC3339),
 	}
 	if p.TTLSeconds > 0 {
 		tok.ExpiresAt = now.UTC().Add(time.Duration(p.TTLSeconds) * time.Second).Format(time.RFC3339)

@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/daemon/fileops"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/proto"
@@ -18,23 +16,29 @@ const primaryTokenID = "primary"
 
 // ClientPolicy binds an authenticated clientSession to its effective role and guardrails.
 type ClientPolicy struct {
-	TokenID      string
-	Label        string
-	Role         string // "admin" | "agent" | "readonly"
-	AllowedRoots []string
-	AllowExec    bool
-	AllowApprove bool
-	ExpiresAt    time.Time
+	TokenID       string
+	Label         string
+	Role          string // "admin" | "agent" | "readonly"
+	AllowedRoots  []string
+	AllowExec     bool
+	AllowTerminal bool
+	AllowWrite    bool
+	AllowAgent    bool
+	AllowApprove  bool
+	ExpiresAt     time.Time
 }
 
 // PrimaryPolicy builds the policy for the built-in primary connectCode.
 func PrimaryPolicy(disableExec bool) ClientPolicy {
 	return ClientPolicy{
-		TokenID:      primaryTokenID,
-		Label:        "primary",
-		Role:         RoleAdmin,
-		AllowExec:    !disableExec,
-		AllowApprove: true,
+		TokenID:       primaryTokenID,
+		Label:         "primary",
+		Role:          RoleAdmin,
+		AllowExec:     !disableExec,
+		AllowTerminal: true,
+		AllowWrite:    true,
+		AllowAgent:    true,
+		AllowApprove:  true,
 	}
 }
 
@@ -50,14 +54,18 @@ func PolicyFromScopedToken(tok ScopedToken, disableExec bool) ClientPolicy {
 			exp = parsed
 		}
 	}
+	caps := resolveTokenCaps(tok.Role, tok.AllowExec, tok.AllowApprove, tok.AllowTerminal, tok.AllowWrite, tok.AllowAgent)
 	return ClientPolicy{
-		TokenID:      tok.ID,
-		Label:        tok.Label,
-		Role:         tok.Role,
-		AllowedRoots: append([]string(nil), tok.AllowedRoots...),
-		AllowExec:    !disableExec && (tok.Role == RoleAdmin || (tok.Role == RoleAgent && tok.AllowExec)),
-		AllowApprove: tok.Role == RoleAdmin || (tok.Role == RoleAgent && tok.AllowApprove),
-		ExpiresAt:    exp,
+		TokenID:       tok.ID,
+		Label:         tok.Label,
+		Role:          tok.Role,
+		AllowedRoots:  append([]string(nil), tok.AllowedRoots...),
+		AllowExec:     !disableExec && caps.AllowExec,
+		AllowTerminal: caps.AllowTerminal,
+		AllowWrite:    caps.AllowWrite,
+		AllowAgent:    caps.AllowAgent,
+		AllowApprove:  caps.AllowApprove,
+		ExpiresAt:     exp,
 	}
 }
 
@@ -84,7 +92,15 @@ func (p ClientPolicy) Capabilities() []string {
 	if p.Role == RoleReadOnly {
 		return caps
 	}
-	caps = append(caps, "terminal", "tea", "file.write")
+	if p.AllowWrite {
+		caps = append(caps, "file.write")
+	}
+	if p.AllowTerminal {
+		caps = append(caps, "terminal")
+	}
+	if p.AllowAgent {
+		caps = append(caps, "tea", "agent")
+	}
 	if p.AllowExec {
 		caps = append(caps, "exec")
 	}
@@ -127,7 +143,7 @@ func (d *Daemon) authorizeRPC(cs *clientSession, method string, params json.RawM
 		}
 		return nil, false
 	}
-	if rpcErr := checkMethodRole(p, method); rpcErr != nil {
+	if rpcErr := checkMethodRole(p, method, params); rpcErr != nil {
 		return rpcErr, false
 	}
 	return d.checkMethodScope(p, method, params), false
@@ -191,7 +207,7 @@ func isASCII(s string) bool {
 	return true
 }
 
-func checkMethodRole(p ClientPolicy, method string) *proto.RPCError {
+func checkMethodRole(p ClientPolicy, method string, params json.RawMessage) *proto.RPCError {
 	switch method {
 	case "host.info", "sessions.list", "terminal.read", "session.history", "file.stat", "file.get":
 		return nil
@@ -201,18 +217,78 @@ func checkMethodRole(p ClientPolicy, method string) *proto.RPCError {
 	if p.Role == RoleReadOnly {
 		return &proto.RPCError{Code: "forbidden", Message: "readonly token cannot invoke " + method}
 	}
-	if method == "host.exec" && !p.AllowExec {
-		return &proto.RPCError{Code: "forbidden", Message: "token does not permit host.exec"}
+	return checkAgentCapabilities(p, method, params)
+}
+
+var methodRequiredCap = map[string]string{
+	"host.exec":            "exec",
+	"file.put":             "write",
+	"terminal.send":        "terminal",
+	"terminal.keys":        "terminal",
+	"terminal.interrupt":   "terminal",
+	"terminal.attach":      "terminal",
+	"terminal.resize":      "terminal",
+	"terminal.detach":      "terminal",
+	"session.prompt":       "agent",
+	"session.abort":        "agent",
+	"session.models":       "agent",
+	"session.set_model":    "agent",
+	"session.set_thinking": "agent",
+	"agent.ask":            "agent",
+	"interaction.respond":  "approve",
+}
+
+func checkAgentCapabilities(p ClientPolicy, method string, params json.RawMessage) *proto.RPCError {
+	if method == "session.create" {
+		return checkSessionCreateCapability(p, params)
 	}
-	if method == "interaction.respond" && !p.AllowApprove {
-		return &proto.RPCError{Code: "forbidden", Message: "token does not permit interaction.respond"}
+	if method == "session.kill" {
+		if !p.AllowTerminal && !p.AllowAgent {
+			return &proto.RPCError{Code: "forbidden", Message: "token does not permit session.kill"}
+		}
+		return nil
+	}
+	reqCap, ok := methodRequiredCap[method]
+	if !ok || policyAllowsCap(p, reqCap) {
+		return nil
+	}
+	return &proto.RPCError{Code: "forbidden", Message: "token does not permit " + method + " (" + reqCap + " disabled)"}
+}
+
+func policyAllowsCap(p ClientPolicy, capName string) bool {
+	switch capName {
+	case "exec":
+		return p.AllowExec
+	case "write":
+		return p.AllowWrite
+	case "terminal":
+		return p.AllowTerminal
+	case "agent":
+		return p.AllowAgent
+	case "approve":
+		return p.AllowApprove
+	default:
+		return false
+	}
+}
+
+func checkSessionCreateCapability(p ClientPolicy, params json.RawMessage) *proto.RPCError {
+	kind := strings.TrimSpace(extractField(params, "kind"))
+	if kind == "" {
+		kind = "tea"
+	}
+	if kind == "shell" && !p.AllowTerminal {
+		return &proto.RPCError{Code: "forbidden", Message: "token does not permit shell terminal creation (allowTerminal=false)"}
+	}
+	if kind == "tea" && !p.AllowAgent {
+		return &proto.RPCError{Code: "forbidden", Message: "token does not permit tea agent session creation (allowAgent=false)"}
 	}
 	return nil
 }
 
 func (d *Daemon) checkMethodScope(p ClientPolicy, method string, params json.RawMessage) *proto.RPCError {
 	switch method {
-	case "session.create", "host.exec":
+	case "session.create", "host.exec", "agent.ask":
 		return checkRequiredCwd(p.AllowedRoots, extractField(params, "cwd"))
 	case "session.kill":
 		sid := extractField(params, "sessionId")
@@ -340,44 +416,4 @@ func extractField(params json.RawMessage, key string) string {
 		}
 	}
 	return ""
-}
-
-func buildAuditEntry(cs *clientSession, method string, params json.RawMessage, rpcErr *proto.RPCError, elapsed time.Duration) audit.Entry {
-	entry := audit.Entry{
-		ClientID:   cs.id,
-		TokenID:    cs.policy.TokenID,
-		Role:       cs.policy.Role,
-		Method:     method,
-		SessionID:  extractField(params, "sessionId"),
-		Path:       extractField(params, "path"),
-		Cwd:        extractField(params, "cwd"),
-		Command:    extractRedactedCommand(method, params),
-		OK:         rpcErr == nil,
-		DurationMs: elapsed.Milliseconds(),
-	}
-	if rpcErr != nil {
-		entry.ErrorCode = rpcErr.Code
-	}
-	return entry
-}
-
-func extractRedactedCommand(method string, params json.RawMessage) string {
-	if method != "host.exec" && method != "session.create" {
-		return ""
-	}
-	var p struct {
-		Argv []string `json:"argv"`
-		Line string   `json:"line"`
-		Kind string   `json:"kind"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return ""
-	}
-	if len(p.Argv) > 0 && strings.TrimSpace(p.Argv[0]) != "" {
-		return filepath.Base(strings.TrimSpace(p.Argv[0]))
-	}
-	if strings.TrimSpace(p.Line) != "" {
-		return "shell-line"
-	}
-	return strings.TrimSpace(p.Kind)
 }

@@ -57,10 +57,23 @@ func emitHostInfo(g globalOpts, raw json.RawMessage, st hostclient.Status, stdio
 	if g.JSON {
 		return writeJSON(stdio.Stdout, out)
 	}
-	fmt.Fprintf(stdio.Stdout, "host=%s (%s) transport=%s rtt=%dms hc=%v terminals=%d tea=%d version=%s\n",
+	fmt.Fprintf(stdio.Stdout, "host=%s (%s) transport=%s rtt=%dms hc=%v terminals=%d tea=%d role=%s version=%s\n",
 		info.Hostname, info.HostID, st.Transport, st.RTTMs,
-		info.HCConnected, info.TerminalCount, info.TeaCount, info.Version)
+		info.HCConnected, info.TerminalCount, info.TeaCount, firstNonEmpty(info.Role, "admin"), info.Version)
+	if names := availableAgentNames(info.AvailableAgents); len(names) > 0 {
+		fmt.Fprintf(stdio.Stdout, "agents=%s\n", strings.Join(names, ","))
+	}
 	return ExitOK
+}
+
+func availableAgentNames(caps []proto.AgentCapability) []string {
+	var names []string
+	for _, a := range caps {
+		if a.Available {
+			names = append(names, a.Name)
+		}
+	}
+	return names
 }
 
 func cmdHosts(g globalOpts, args []string, stdio IO) int {
@@ -127,13 +140,19 @@ func cmdHostAdd(g globalOpts, args []string, stdio IO) int {
 		return ExitOK
 	}
 	fs := newSubFlagSet("host add", &g, stdio.Stderr)
+	overwrite := fs.Bool("overwrite", false, "replace existing host profile with the same alias")
+	force := fs.Bool("force", false, "alias for --overwrite")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil {
 		return ExitUsage
 	}
 	name := strings.TrimSpace(strings.Join(pos, " "))
 	if name == "" {
-		fmt.Fprintln(stdio.Stderr, "tea-hc host add: host name required (e.g. tea-hc host add devbox --uri-stdin)")
+		fmt.Fprintln(stdio.Stderr, "tea-hc host add: host alias required (e.g. tea-hc host add devbox --uri-stdin)")
+		return ExitUsage
+	}
+	if strings.EqualFold(name, "local") {
+		fmt.Fprintln(stdio.Stderr, "tea-hc host add: alias \"local\" is reserved for the auto-discovered local daemon")
 		return ExitUsage
 	}
 	rawURI, _, code, err := readURIInput(stdio, g)
@@ -145,10 +164,14 @@ func cmdHostAdd(g globalOpts, args []string, stdio IO) int {
 		fmt.Fprintln(stdio.Stderr, "tea-hc host add: pairing URI required via --uri-stdin, --uri, or TEA_HC_PAIR_URI")
 		return ExitUsage
 	}
-	return saveAddedHost(g, name, rawURI, stdio)
+	return saveAddedHost(g, name, rawURI, *overwrite || *force, stdio)
 }
 
-func saveAddedHost(g globalOpts, name, rawURI string, stdio IO) int {
+func sameHostProfileEndpoint(a, b hostclient.HostProfile) bool {
+	return a.RelayURL == b.RelayURL && a.LANURL == b.LANURL && a.ConnectCode == b.ConnectCode
+}
+
+func saveAddedHost(g globalOpts, name, rawURI string, overwrite bool, stdio IO) int {
 	prof, err := hostclient.ProfileFromPairingURI(name, rawURI)
 	if err != nil {
 		fmt.Fprintln(stdio.Stderr, "tea-hc host add: invalid pairing URI (expected tea-hc://connect?u=...&k=...)")
@@ -163,6 +186,16 @@ func saveAddedHost(g globalOpts, name, rawURI string, stdio IO) int {
 	replaced := false
 	for i := range list {
 		if strings.EqualFold(list[i].Name, name) {
+			if sameHostProfileEndpoint(list[i], prof) {
+				prof = list[i]
+				replaced = true
+				break
+			}
+			if !overwrite {
+				ep := firstNonEmpty(sanitizeEndpoint(list[i].RelayURL), sanitizeEndpoint(list[i].LANURL))
+				fmt.Fprintf(stdio.Stderr, "tea-hc host add: host alias %q already exists (endpoint=%s); pick a distinct alias or re-run with --overwrite to replace it\n", list[i].Name, ep)
+				return ExitUsage
+			}
 			prof.ID = list[i].ID
 			list[i] = prof
 			replaced = true

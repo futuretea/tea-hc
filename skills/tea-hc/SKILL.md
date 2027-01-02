@@ -1,94 +1,121 @@
 ---
 name: tea-hc
-description: "Operate remote inner-network machines over E2E-encrypted WebSockets via tea-hc + tea-relay, controlling herdr (hc) terminals, one-shot host commands, file transfers, and @futuretea/tea coding tasks. Use when the user asks to connect to a remote dev machine, run commands via tea-hc, delegate tasks with tea-hc ask, transfer files with tea-hc cp, or troubleshoot tea-hc connectivity."
+description: "Operate one or more remote inner-network machines over E2E-encrypted WebSockets via tea-hc + tea-relay, controlling herdr (hc) terminals, one-shot commands, file transfers, and remote coding agents (tea, codex, kimi, agy, claude, acpx). Use when connecting to remote dev machines, managing multiple hosts, delegating tasks with tea-hc ask --agent, transferring files with tea-hc cp, or troubleshooting tea-hc connectivity."
 ---
 
 # tea-hc Remote Host Control
 
-Operate a remote machine running `herdr` (`hc`) + `tea-hc daemon` (with optional `@futuretea/tea`) over E2E-encrypted `wss://`.
+Operate one or more remote machines running `herdr` (`hc`) + `tea-hc daemon` (with optional `@futuretea/tea`, `codex`, `kimi`, `agy`, `claude`, or `acpx`) over E2E-encrypted `wss://`.
 
 ## 1. Quick Decision Table
 
 | Need | Preferred Command |
 | --- | --- |
-| Quick shell / git / read-only check | `tea-hc exec --cwd <dir> -- <cmd...>` |
-| Delegate a coding/analysis task to remote `@futuretea/tea` | `tea-hc ask --cwd <dir> "<task>"` |
-| Upload or download files (up to 64 MiB, SHA-256 verified) | `tea-hc cp <local> :<remote>` / `tea-hc cp :<remote> <local>` |
-| Long-lived interactive shell / TUI agent | `tea-hc new` -> `send` -> `wait --output <marker>` -> `read` -> `kill --yes` |
+| List configured remote machines | `tea-hc hosts --json` |
+| Diagnose remote relay + E2E link | `tea-hc --host <alias> doctor --json` |
+| Inspect role, capabilities, roots & installed agents | `tea-hc --host <alias> info --json` |
+| Quick shell / git / read-only check | `tea-hc --host <alias> exec --cwd <dir> -- <cmd...>` |
+| Delegate a coding/analysis task to a remote agent | `tea-hc --host <alias> ask --agent auto --cwd <dir> "<task>"` |
+| Upload or download files (up to 64 MiB, SHA-256 verified) | `tea-hc --host <alias> cp <local> :<remote>` / `:<remote> <local>` |
+| Long-lived interactive shell / TUI | `tea-hc --host <alias> new` -> `send` -> `wait --output <marker>` -> `read` -> `kill --yes` |
 
-Always pass `--json` on inspection commands (`doctor`, `info`, `ls`, `wait`, `history`) and always place `--` before remote command arguments.
+Always pass `--host <alias>` on every command when managing multiple machines, pass `--json` on inspection commands (`hosts`, `doctor`, `info`, `ls`, `wait`, `history`), and place `--` before remote command arguments.
 
-## 2. Bootstrap & Pre-flight
+## 2. Bootstrap, Version Check & Multi-Host Pre-flight
 
-1. **Install `tea-hc` if missing** (Linux `amd64`/`arm64` or macOS `arm64`):
+1. **Install or upgrade `tea-hc`** (Linux `amd64`/`arm64` or macOS `arm64`, POSIX-safe):
    ```sh
-   if ! command -v tea-hc >/dev/null 2>&1; then
+   MIN_VER="0.4.0"
+   export PATH="$HOME/.local/bin:$PATH"
+   ver_lt() { awk -v a="$1" -v b="$2" 'BEGIN{sub(/^v/,"",a);sub(/^v/,"",b);pa=(index(a,"-")>0);pb=(index(b,"-")>0);sub(/-.*/,"",a);sub(/-.*/,"",b);split(a,x,".");split(b,y,".");for(i=1;i<=3;i++){if(x[i]+0<y[i]+0)exit 0;if(x[i]+0>y[i]+0)exit 1}if(pa&&!pb)exit 0;exit 1}'; }
+   CUR_VER="$(tea-hc version --json 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v*\([^"]*\)".*/\1/p' || true)"
+   if ! command -v tea-hc >/dev/null 2>&1 || [ -z "$CUR_VER" ] || ver_lt "$CUR_VER" "$MIN_VER"; then
      curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh
-     export PATH="$HOME/.local/bin:$PATH"
    fi
    ```
-2. **Persist once in ephemeral shells (recommended)** so subshells never lose the target:
+2. **Register each machine under a distinct alias** (defaults to hostname; refuses silent overwrite on conflict):
    ```sh
-   printf '%s' '<pairing-uri>' | tea-hc host add main --uri-stdin >/dev/null
+   printf '%s' '<pairing-uri>' | tea-hc host add '<alias>' --uri-stdin >/dev/null
    ```
-   (Re-running `host add main` updates `main` in-place. Alternatively export `TEA_HC_PAIR_URI`.)
-   **MUST NOT** echo, print, log, or commit the pairing URI or `connectCode`.
-3. **Check connection & permissions**:
+   - Re-adding the **same** pairing URI under the same alias is a safe no-op.
+   - Adding a **different** host/token under an existing alias exits `2` (`alias conflict`). Pick a new alias (e.g. `mac-work`, `gpu-box`) or ask the user before passing `--overwrite`.
+   - **MUST NOT** echo, print, log, or commit any pairing URI or `connectCode`.
+3. **Verify target connectivity & permissions**:
    ```sh
-   tea-hc info --json
+   tea-hc --host '<alias>' doctor --json
+   tea-hc --host '<alias>' info --json
    ```
-   Inspect `role` (`admin`/`agent`/`readonly`), `capabilities`, and `allowedRoots`. When `allowedRoots` is non-empty, always pass `--cwd` inside those roots. Run `tea-hc doctor --json` if connection fails.
+   Check `role`, `capabilities`, `allowedRoots`, and `availableAgents`. When `allowedRoots` is non-empty, always pass `--cwd` inside those roots.
+   - On pure client machines (no local `daemon.json`), `tea-hc doctor` auto-targets the sole saved remote host, or lists configured aliases when multiple hosts exist (`--local` forces local host diagnostics).
 
 ## 3. Core Workflows
 
 ### A. One-Shot Commands (`exec`)
 ```sh
-tea-hc exec --cwd /path/to/repo -- git status -s
-tea-hc exec --cwd /path/to/repo --cmd 'rg -n "TODO" internal/ | head -n 40'
+tea-hc --host <alias> exec --cwd /path/to/repo -- git status -s
+tea-hc --host <alias> exec --cwd /path/to/repo --cmd 'rg -n "TODO" internal/ | head -n 40'
 ```
 Pipe multiline input via `--stdin`.
 
-### B. Delegate Coding Tasks to Remote `tea` (`ask`)
+### B. Delegate Coding Tasks (`ask --agent`)
 ```sh
-# Single command: starts tea, waits for hc-bridge bind & turn settle, prints final reply, cleans up
-tea-hc ask --cwd /path/to/repo "Summarize failing tests and propose a minimal fix"
+# Default (--agent tea): native hc-bridge session, full interactive approvals
+tea-hc --host <alias> ask --cwd /path/to/repo "Summarize failing tests and propose a minimal fix"
 
-# Keep session alive for follow-up turns
-tea-hc ask --cwd /path/to/repo --keep "Inspect internal/auth"
-tea-hc ask --session hc:t2 "Now add unit tests for token expiry"
+# Auto-select best installed agent (prefers tea when available, else codex/kimi/agy/claude)
+tea-hc --host <alias> ask --agent auto --cwd /path/to/repo --json "Inspect internal/auth"
+
+# Target a specific agent adapter (codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw)
+tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --json "Review recent diff"
+tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --session <sessionId> --json "Apply fix #1"
+
+# Keep tea session alive for follow-up turns
+tea-hc --host <alias> ask --cwd /path/to/repo --keep "Inspect internal/auth"
+tea-hc --host <alias> ask --session hc:t2 "Now add unit tests for token expiry"
 ```
-If `tea-hc ask` exits with code **`4`** (`pending_interaction`), the session is automatically kept alive—report `sessionId`, `requestId`, and the requested action to the user, and wait for explicit approval before calling `tea-hc respond`.
+- **Approvals & exit code `4`**:
+  - `--agent tea` supports full interactive approvals (`approvalSupported: true`): on exit code `4` (`pending_interaction`), the session stays alive—report `sessionId`, `requestId`, and requested action to the user, and wait for explicit approval before `tea-hc --host <alias> respond`.
+  - Non-interactive CLI/ACP adapters (`codex`, `kimi`, `agy`, `claude`, `acp:*`) report `approvalSupported: false`; if an adapter hits a permission gate it exits `4` with `status: "pending_interaction"` and `pendingDetail` so you can escalate to the user.
 
 ### C. File Transfer (`cp`)
 ```sh
-tea-hc cp ./patch.diff :/path/to/repo/patch.diff --overwrite --json
-tea-hc cp :/path/to/repo/build.log ./build.log --json
+tea-hc --host <alias> cp ./patch.diff :/path/to/repo/patch.diff --overwrite --json
+tea-hc --host <alias> cp :/path/to/repo/build.log ./build.log --json
 ```
 
 ### D. Persistent Terminals (`new` / `send` / `wait` / `read` / `kill`)
 ```sh
-TID=$(tea-hc new --cwd /path/to/repo --name build -- go test ./...)
-tea-hc wait "$TID" --timeout 180s --json
-tea-hc read "$TID" --lines 80
-tea-hc kill "$TID" --yes
+TID=$(tea-hc --host <alias> new --cwd /path/to/repo --name build -- go test ./...)
+tea-hc --host <alias> wait "$TID" --timeout 180s --json
+tea-hc --host <alias> read "$TID" --lines 80
+tea-hc --host <alias> kill "$TID" --yes
 ```
-- **Plain shells (`zsh`/`bash`)**: use `tea-hc send <id> "..."` followed by `tea-hc wait <id> --output <marker>` or `tea-hc read <id>` (plain shells do not emit agent `idle` turns for `send --wait`).
-- **Existing terminals**: always `tea-hc read <id> --lines 40` before sending input; use `tea-hc keys <id> -- ctrl+c` or `tea-hc interrupt <id>` to stop a stuck process.
+- Plain shells (`zsh`/`bash`): `wait --output` watches new stream output after subscribing; for quick commands prefer `exec` or follow `send` directly with `read <id>`.
+- Existing terminals: always `read <id> --lines 40` before sending input; use `keys <id> -- ctrl+c` or `interrupt <id>` to stop a stuck process.
 
 ### E. Responding to Pending `tea` Interactions (`respond`)
-`tea-hc respond` automatically adapts to the pending interaction kind (`confirm`, `plan_review`, `question`) and verifies real resolution:
 ```sh
-# Approve ONLY after explicit user confirmation:
-tea-hc respond hc:t2 <requestId> --approve --allow-approve [--option "<label>"] --json
+# Approve confirm / plan_review ONLY after explicit user confirmation:
+tea-hc --host <alias> respond hc:t2 <requestId> --approve --allow-approve [--option "<label>"] --json
+# Answer a question interaction ONLY after user confirmation:
+tea-hc --host <alias> respond hc:t2 <requestId> --response-json '{"kind":"submitted","answers":[{"questionId":"q1","selectedOptionIds":["opt1"]}]}' --allow-approve --json
 # Deny / close / revise / cancel:
-tea-hc respond hc:t2 <requestId> --deny --json
-tea-hc respond hc:t2 <requestId> --revise "Only touch internal/foo.go" --json
-tea-hc respond hc:t2 <requestId> --cancel --json
+tea-hc --host <alias> respond hc:t2 <requestId> --deny --json
+tea-hc --host <alias> respond hc:t2 <requestId> --revise "Only touch internal/foo.go" --json
+tea-hc --host <alias> respond hc:t2 <requestId> --cancel --json
 ```
 
-## 4. Safety Rules & Exit Codes
+## 4. Permission Boundaries, Recovery & Exit Codes
 
-- **MUST NOT** leak `TEA_HC_PAIR_URI`, `connectCode`, or remote secret files (`.env`, SSH keys, tokens).
-- **MUST NOT** pass `--allow-approve` on `tea-hc respond` autonomously—always stop on exit code `4` and ask the user first.
-- **MUST NOT** run destructive remote actions (`kill --yes` on user terminals, `rm -rf`, `git push --force`) without explicit confirmation.
-- **Exit codes**: `0` ok (for non-JSON `exec`, remote exit code) · `1` transport/runtime/rejected error · `2` usage/safety flag error · `3` auth failed/expired · `4` timeout or `pending_interaction`.
+- **True read-only (`role=readonly`)**: only `info`, `ls`, `read`, `history`, `file.stat`, and `cp` download (`file.get`) are permitted; all writes, `exec`, shell terminals, agents, and approvals are denied.
+- **Fine-grained `role=agent` capabilities**: tokens may disable `exec`, `terminal`, `file.write`, `agent`, or `approve` independently (`--no-exec` also disables raw shell terminals by default). Always inspect `capabilities` in `info --json` before acting.
+- **Root boundary (`allowedRoots`)**: strictly enforced on file ops (`cp`) and starting `cwd` (`exec`/`new`/`ask`), not an OS chroot.
+- **Disconnect / error recovery**:
+  - `host offline` / transient relay drop: wait briefly and re-run `tea-hc --host <alias> doctor --json` before retrying idempotent commands.
+  - Exit `3` (`auth failed` / `token_expired`): ask the user for a fresh onboarding prompt/token, then re-register with `--overwrite` after confirmation.
+  - Exit `1` (`permission denied`): check `tea-hc --host <alias> info --json` (`capabilities` and `allowedRoots`) instead of retrying blindly.
+- **Safety rules**:
+  - **MUST NOT** leak `TEA_HC_PAIR_URI`, `connectCode`, or remote secret files (`.env`, SSH keys, tokens).
+  - **MUST NOT** pass `--allow-approve` on `respond` autonomously—always stop on exit `4` and ask the user first.
+  - **MUST NOT** run destructive remote actions (`kill --yes` on user terminals, `rm -rf`, `git push --force`) without explicit confirmation.
+- **Exit codes**: `0` ok (non-JSON `exec` returns remote exit code) · `1` runtime/transport/permission error · `2` usage or host-alias conflict · `3` auth failed/expired · `4` timeout or `pending_interaction`.

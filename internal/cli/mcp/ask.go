@@ -18,18 +18,94 @@ func normalizeMCPSessionID(raw string) string {
 	return "hc:" + id
 }
 
+type mcpAskArgs struct {
+	Prompt     string  `json:"prompt"`
+	Agent      string  `json:"agent"`
+	Model      string  `json:"model"`
+	Cwd        string  `json:"cwd"`
+	SessionID  string  `json:"sessionId"`
+	Name       string  `json:"name"`
+	Keep       bool    `json:"keep"`
+	TimeoutSec float64 `json:"timeoutSec"`
+}
+
 func (s *Server) toolAsk(ctx context.Context, args json.RawMessage) (string, bool) {
-	var p struct {
-		Prompt     string  `json:"prompt"`
-		Cwd        string  `json:"cwd"`
-		SessionID  string  `json:"sessionId"`
-		Name       string  `json:"name"`
-		Keep       bool    `json:"keep"`
-		TimeoutSec float64 `json:"timeoutSec"`
-	}
+	var p mcpAskArgs
 	if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.Prompt) == "" {
 		return "prompt required", true
 	}
+	agentName := strings.ToLower(strings.TrimSpace(p.Agent))
+	if agentName == "" {
+		agentName = "tea"
+	}
+	if agentName == "auto" {
+		agentName = s.resolveMCPAutoAgent(ctx)
+	}
+	if agentName != "tea" {
+		return s.toolAdapterAsk(ctx, agentName, p)
+	}
+	return s.toolTeaAsk(ctx, p)
+}
+
+func (s *Server) resolveMCPAutoAgent(ctx context.Context) string {
+	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout())
+	defer cancel()
+	raw, err := s.client.Request(rctx, "host.info", nil)
+	if err != nil {
+		return "tea"
+	}
+	var info proto.HostInfo
+	if json.Unmarshal(raw, &info) != nil {
+		return "tea"
+	}
+	return pickMCPAutoAgent(info)
+}
+
+func pickMCPAutoAgent(info proto.HostInfo) string {
+	if info.HCConnected && hasAvailableAgent(info.AvailableAgents, "tea") {
+		return "tea"
+	}
+	for _, a := range info.AvailableAgents {
+		if a.Available && a.Name != "tea" && a.Name != "acpx" {
+			return a.Name
+		}
+	}
+	return "tea"
+}
+
+func hasAvailableAgent(list []proto.AgentCapability, name string) bool {
+	for _, a := range list {
+		if a.Name == name && a.Available {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) toolAdapterAsk(ctx context.Context, agentName string, p mcpAskArgs) (string, bool) {
+	waitSec := clampMCPTimeoutSec(p.TimeoutSec, 180)
+	rctx, cancel := context.WithTimeout(ctx, time.Duration(waitSec*float64(time.Second))+5*time.Second)
+	defer cancel()
+	raw, err := s.client.Request(rctx, "agent.ask", proto.AgentAskParams{
+		Agent:      agentName,
+		Prompt:     p.Prompt,
+		Cwd:        strings.TrimSpace(p.Cwd),
+		SessionID:  strings.TrimSpace(p.SessionID),
+		Model:      strings.TrimSpace(p.Model),
+		TimeoutSec: waitSec,
+	})
+	if err != nil {
+		return err.Error(), true
+	}
+	var res proto.AgentAskResult
+	if json.Unmarshal(raw, &res) != nil {
+		return strings.TrimSpace(string(raw)), false
+	}
+	isErr := res.Status == "error" || res.Status == "canceled" || res.Status == "timed_out"
+	return strings.TrimSpace(string(raw)), isErr
+}
+
+func (s *Server) toolTeaAsk(ctx context.Context, p mcpAskArgs) (string, bool) {
 	sid := normalizeMCPSessionID(p.SessionID)
 	created := false
 	if sid == "" {

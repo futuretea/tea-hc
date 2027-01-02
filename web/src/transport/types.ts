@@ -205,7 +205,11 @@ export interface TokenSummary {
   role: "readonly" | "agent" | "admin";
   allowedRoots?: string[];
   allowExec: boolean;
+  allowTerminal?: boolean;
+  allowWrite?: boolean;
+  allowAgent?: boolean;
   allowApprove: boolean;
+  capabilities?: string[];
   createdAt: string;
   expiresAt?: string;
   expired?: boolean;
@@ -214,8 +218,12 @@ export interface TokenSummary {
 export interface CreateAgentTokenInput {
   label: string;
   role: "readonly" | "agent" | "admin";
+  hostAlias?: string;
   allowedRoots?: string[];
   allowExec: boolean;
+  allowTerminal?: boolean;
+  allowWrite?: boolean;
+  allowAgent?: boolean;
   allowApprove: boolean;
   ttlSeconds?: number;
 }

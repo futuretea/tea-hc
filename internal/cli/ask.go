@@ -18,6 +18,8 @@ const (
 )
 
 type askOpts struct {
+	agent     string
+	model     string
 	cwd       string
 	sessionID string
 	name      string
@@ -41,14 +43,29 @@ func cmdAsk(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	}
 	defer tc.client.Close()
 
+	agentName := opts.agent
+	if agentName == "auto" {
+		agentName = resolveAutoAgent(ctx, tc, g)
+	}
+	if agentName != "tea" {
+		opts.agent = agentName
+		return runAdapterAskFlow(ctx, tc, g, opts, stdio)
+	}
+	opts.sessionID = normalizeSessionID(opts.sessionID)
+	if opts.sessionID != "" && (opts.cwd != "" || opts.name != "") {
+		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --session cannot be combined with --cwd or --name for tea")
+		return ExitUsage
+	}
 	return runAskFlow(ctx, tc, g, opts, stdio)
 }
 
 func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	fs := newSubFlagSet("ask", g, stdio.Stderr)
 	var o askOpts
-	fs.StringVar(&o.cwd, "cwd", "", "working directory on remote host (for new tea session)")
-	fs.StringVar(&o.sessionID, "session", "", "reuse an existing tea session ID instead of starting a new one")
+	fs.StringVar(&o.agent, "agent", "tea", "target agent adapter (tea, codex, kimi, agy, claude, acp:<name>, or auto)")
+	fs.StringVar(&o.model, "model", "", "optional model ID override (for non-tea CLI/ACP adapters)")
+	fs.StringVar(&o.cwd, "cwd", "", "working directory on remote host")
+	fs.StringVar(&o.sessionID, "session", "", "reuse an existing agent session/thread ID")
 	fs.StringVar(&o.name, "name", "", "optional terminal name (for new tea session)")
 	fs.BoolVar(&o.keep, "keep", false, "keep newly created tea session alive after turn settles")
 	fs.BoolVar(&o.stdin, "stdin", false, "read prompt text from stdin")
@@ -56,10 +73,12 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	if err != nil {
 		return askOpts{}, ExitUsage
 	}
+	o.agent = firstNonEmpty(strings.ToLower(o.agent), "tea")
+	o.model = strings.TrimSpace(o.model)
 	o.cwd = strings.TrimSpace(o.cwd)
-	o.sessionID = normalizeSessionID(o.sessionID)
+	o.sessionID = strings.TrimSpace(o.sessionID)
 	o.name = strings.TrimSpace(o.name)
-	if o.sessionID != "" && (o.cwd != "" || o.name != "") {
+	if o.agent == "tea" && o.sessionID != "" && (o.cwd != "" || o.name != "") {
 		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --session cannot be combined with --cwd or --name")
 		return askOpts{}, ExitUsage
 	}
@@ -279,11 +298,13 @@ func isTeaSessionLost(data json.RawMessage, sid string) bool {
 func emitPendingInteraction(g globalOpts, sid, reqID string, data json.RawMessage, stdio IO) {
 	if g.JSON {
 		_ = writeJSON(stdio.Stdout, map[string]any{
-			"status":      "pending_interaction",
-			"sessionId":   sid,
-			"requestId":   reqID,
-			"kept":        true,
-			"interaction": data,
+			"agent":             "tea",
+			"approvalSupported": true,
+			"status":            "pending_interaction",
+			"sessionId":         sid,
+			"requestId":         reqID,
+			"kept":              true,
+			"interaction":       data,
 		})
 		return
 	}
@@ -351,10 +372,12 @@ func emitAskResult(g globalOpts, sid string, kept bool, reply string, res askWai
 
 func emitAskJSON(sid string, kept bool, reply string, res askWaitOutcome, failed bool, stdio IO) int {
 	out := map[string]any{
-		"status":    "settled",
-		"sessionId": sid,
-		"kept":      kept,
-		"reply":     reply,
+		"agent":             "tea",
+		"approvalSupported": true,
+		"status":            "settled",
+		"sessionId":         sid,
+		"kept":              kept,
+		"reply":             reply,
 	}
 	if res.aborted {
 		out["aborted"] = true
@@ -385,57 +408,6 @@ func emitAskPlain(sid string, kept bool, reply string, res askWaitOutcome, faile
 	}
 	if failed {
 		return ExitError
-	}
-	return ExitOK
-}
-
-func cmdHistory(ctx context.Context, g globalOpts, args []string, stdio IO) int {
-	if hasHelpFlag(args) {
-		fmt.Fprint(stdio.Stdout, subcommandHelp["history"])
-		return ExitOK
-	}
-	fs := newSubFlagSet("history", &g, stdio.Stderr)
-	limit := fs.Int("limit", 30, "maximum entries to fetch")
-	before := fs.String("before", "", "pagination cursor")
-	pos, err := parseFlexFlags(fs, args)
-	if err != nil || len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
-		if err == nil {
-			fmt.Fprintln(stdio.Stderr, "tea-hc history: single session ID required")
-		}
-		return ExitUsage
-	}
-	id := normalizeSessionID(pos[0])
-	tc, code := connectTarget(ctx, stdio, g)
-	if code != ExitOK {
-		return code
-	}
-	defer tc.client.Close()
-
-	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
-	defer cancel()
-	raw, err := tc.client.Request(rctx, "session.history", proto.SessionHistoryParams{
-		SessionID:    id,
-		BeforeCursor: strings.TrimSpace(*before),
-		Limit:        *limit,
-	})
-	if err != nil {
-		return reportRPCError(stdio.Stderr, err, tc.secrets)
-	}
-	return emitHistoryResult(g, raw, stdio)
-}
-
-func emitHistoryResult(g globalOpts, raw json.RawMessage, stdio IO) int {
-	if g.JSON {
-		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
-		return ExitOK
-	}
-	var page transcript.Page
-	if err := json.Unmarshal(raw, &page); err != nil {
-		fmt.Fprintf(stdio.Stderr, "tea-hc history: invalid response: %v\n", err)
-		return ExitError
-	}
-	for _, e := range page.Entries {
-		fmt.Fprintf(stdio.Stdout, "[%s] %s\n", e.Role, strings.TrimSpace(e.Text))
 	}
 	return ExitOK
 }

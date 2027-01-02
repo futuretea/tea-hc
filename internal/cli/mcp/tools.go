@@ -44,8 +44,8 @@ func toolDefinitions() []toolSpec {
 		{Name: "exec", Description: "Run a one-shot command on the remote host via hc machine.exec.", InputSchema: objSchema(map[string]any{
 			"argv": strArr("Command argv"), "line": strProp("Shell command line"), "cwd": strProp("Working directory"), "timeoutSec": numProp("Timeout in seconds"),
 		})},
-		{Name: "ask", Description: "Delegate a coding task to remote @futuretea/tea in one call (creates/reuses tea session, waits for settle, returns final reply).", InputSchema: objSchema(map[string]any{
-			"prompt": strProp("Task prompt for remote tea"), "cwd": strProp("Working directory"), "sessionId": strProp("Optional existing tea session ID to reuse"), "name": strProp("Optional session name"), "keep": boolProp("Keep newly created tea session alive after reply"), "timeoutSec": numProp("Wait timeout seconds (1..300)"),
+		{Name: "ask", Description: "Delegate a coding task to a remote agent (default tea; supports auto, tea, codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw).", InputSchema: objSchema(map[string]any{
+			"prompt": strProp("Task prompt for remote agent"), "agent": strProp("Target agent: tea (default), auto, codex, kimi, agy, claude, or acp:<name>"), "model": strProp("Optional model ID override for CLI/ACP adapters"), "cwd": strProp("Working directory"), "sessionId": strProp("Optional existing session/thread ID to reuse"), "name": strProp("Optional tea session name"), "keep": boolProp("Keep newly created tea session alive after reply"), "timeoutSec": numProp("Wait timeout seconds (1..300)"),
 		}, "prompt")},
 		{Name: "terminal_new", Description: "Start a persistent herdr terminal or tea session.", InputSchema: objSchema(map[string]any{
 			"kind": strProp("shell or tea"), "cwd": strProp("Working directory"), "name": strProp("Optional name"), "argv": strArr("Command argv"), "line": strProp("Shell line"),

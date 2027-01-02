@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/futuretea/tea-hc/internal/proto"
@@ -163,4 +164,94 @@ func emitExecPlain(res proto.HostExecResult, outBytes, errBytes []byte, stdio IO
 		return ExitError
 	}
 	return *res.ExitCode
+}
+
+func resolveAutoAgent(ctx context.Context, tc *targetConn, g globalOpts) string {
+	rctx, cancel := rpcContext(ctx, g, 5*time.Second)
+	defer cancel()
+	raw, err := tc.client.Request(rctx, "host.info", nil)
+	if err != nil {
+		return "tea"
+	}
+	var info proto.HostInfo
+	if json.Unmarshal(raw, &info) != nil {
+		return "tea"
+	}
+	return pickAutoAgent(info)
+}
+
+func pickAutoAgent(info proto.HostInfo) string {
+	if info.HCConnected && agentIsAvailable(info.AvailableAgents, "tea") {
+		return "tea"
+	}
+	for _, a := range info.AvailableAgents {
+		if a.Available && a.Name != "tea" && a.Name != "acpx" {
+			return a.Name
+		}
+	}
+	return "tea"
+}
+
+func agentIsAvailable(list []proto.AgentCapability, name string) bool {
+	for _, a := range list {
+		if a.Name == name && a.Available {
+			return true
+		}
+	}
+	return false
+}
+
+func runAdapterAskFlow(ctx context.Context, tc *targetConn, g globalOpts, opts askOpts, stdio IO) int {
+	rctx, cancel, timeoutSec := blockingRPCContext(ctx, g, defaultAskTimeout.Seconds())
+	defer cancel()
+	raw, err := tc.client.Request(rctx, "agent.ask", proto.AgentAskParams{
+		Agent:      opts.agent,
+		Prompt:     opts.prompt,
+		Cwd:        opts.cwd,
+		SessionID:  opts.sessionID,
+		Model:      opts.model,
+		TimeoutSec: timeoutSec,
+	})
+	if err != nil {
+		return reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	var res proto.AgentAskResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc ask: invalid agent.ask response: %v\n", err)
+		return ExitError
+	}
+	return emitAdapterAskResult(g, res, stdio)
+}
+
+func emitAdapterAskResult(g globalOpts, res proto.AgentAskResult, stdio IO) int {
+	if g.JSON {
+		if code := writeJSON(stdio.Stdout, res); code != ExitOK {
+			return code
+		}
+	} else {
+		emitAdapterAskPlain(res, stdio)
+	}
+	switch res.Status {
+	case "settled":
+		return ExitOK
+	case "pending_interaction", "timed_out":
+		return ExitPendingOrTimeout
+	default:
+		return ExitError
+	}
+}
+
+func emitAdapterAskPlain(res proto.AgentAskResult, stdio IO) {
+	if res.Error != "" {
+		fmt.Fprintf(stdio.Stderr, "tea-hc ask (%s): %s\n", res.Agent, res.Error)
+	}
+	if res.PendingDetail != "" {
+		fmt.Fprintf(stdio.Stderr, "tea-hc ask (%s): pending approval/permission: %s\n", res.Agent, res.PendingDetail)
+	}
+	if res.Reply != "" {
+		fmt.Fprintln(stdio.Stdout, res.Reply)
+	}
+	if res.SessionID != "" {
+		fmt.Fprintf(stdio.Stderr, "session: %s (agent=%s)\n", res.SessionID, res.Agent)
+	}
 }

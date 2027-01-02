@@ -473,36 +473,54 @@ func TestCLITokenAndCopyRoundTrip(t *testing.T) {
 }
 
 func TestCLIAgentDXPromptHostUpsertAndAsk(t *testing.T) {
-	// 1. host add <name> must upsert in-place (idempotent) instead of duplicating profiles.
+	// 1. host add <alias>: idempotent for same URI, refuses conflict without --overwrite, replaces with --overwrite.
 	profilesPath := filepath.Join(t.TempDir(), "hosts.json")
 	code1, _ := e2e.GenerateConnectCode()
 	code2, _ := e2e.GenerateConnectCode()
 	uri1, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: "wss://relay1.example.com", ConnectCode: code1})
 	uri2, _ := e2e.FormatPairingURI(e2e.PairingURI{RelayURL: "wss://relay2.example.com", ConnectCode: code2})
+	noDaemon := filepath.Join(t.TempDir(), "none.json")
 
-	add1 := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: filepath.Join(t.TempDir(), "none.json"), Stdin: strings.NewReader(uri1)}
-	c, id1, errStr := runCLI([]string{"host", "add", "main", "--uri-stdin"}, add1)
+	add1 := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: noDaemon, Stdin: strings.NewReader(uri1)}
+	c, id1, errStr := runCLI([]string{"host", "add", "dev-mac", "--uri-stdin"}, add1)
 	if c != 0 {
 		t.Fatalf("host add 1 failed: code=%d err=%q", c, errStr)
 	}
-	add2 := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: filepath.Join(t.TempDir(), "none.json"), Stdin: strings.NewReader(uri2)}
-	c, id2, errStr := runCLI([]string{"host", "add", "MAIN", "--uri-stdin"}, add2)
-	if c != 0 || strings.TrimSpace(id1) != strings.TrimSpace(id2) {
-		t.Fatalf("expected idempotent upsert preserving ID, got id1=%q id2=%q code=%d err=%q", id1, id2, c, errStr)
+	// Reserved name "local" is rejected.
+	addLocal := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: noDaemon, Stdin: strings.NewReader(uri1)}
+	if c, _, _ := runCLI([]string{"host", "add", "local", "--uri-stdin"}, addLocal); c != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for reserved alias local, got %d", c)
 	}
-	_, hostsOut, _ := runCLI([]string{"hosts", "--json"}, add2)
+	// Exact same URI under same alias is an idempotent no-op.
+	addSame := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: noDaemon, Stdin: strings.NewReader(uri1)}
+	c, idSame, errStr := runCLI([]string{"host", "add", "DEV-MAC", "--uri-stdin"}, addSame)
+	if c != 0 || strings.TrimSpace(id1) != strings.TrimSpace(idSame) {
+		t.Fatalf("expected idempotent no-op for same URI, got id1=%q idSame=%q code=%d err=%q", id1, idSame, c, errStr)
+	}
+	// Different URI under same alias MUST fail without --overwrite.
+	addConflict := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: noDaemon, Stdin: strings.NewReader(uri2)}
+	if c, _, errStr := runCLI([]string{"host", "add", "DEV-MAC", "--uri-stdin"}, addConflict); c != cli.ExitUsage || !strings.Contains(errStr, "--overwrite") {
+		t.Fatalf("expected ExitUsage conflict warning, got code=%d err=%q", c, errStr)
+	}
+	// Explicit --overwrite replaces in-place preserving ID.
+	addOverwrite := cli.IO{ProfilesPath: profilesPath, DaemonStatePath: noDaemon, Stdin: strings.NewReader(uri2)}
+	c, id2, errStr := runCLI([]string{"host", "add", "DEV-MAC", "--overwrite", "--uri-stdin"}, addOverwrite)
+	if c != 0 || strings.TrimSpace(id1) != strings.TrimSpace(id2) {
+		t.Fatalf("expected --overwrite to preserve ID, got id1=%q id2=%q code=%d err=%q", id1, id2, c, errStr)
+	}
+	_, hostsOut, _ := runCLI([]string{"hosts", "--json"}, addOverwrite)
 	if strings.Contains(hostsOut, "relay1.example.com") || !strings.Contains(hostsOut, "relay2.example.com") {
 		t.Fatalf("expected updated relay2 URL only, got %s", hostsOut)
 	}
 
-	// 2. token create --prompt fails closed without relayUrl, succeeds with relayUrl.
+	// 2. token create --prompt fails closed without relayUrl, succeeds with custom --host-name and version check.
 	stateDir := t.TempDir()
 	offlineState := filepath.Join(stateDir, "daemon.json")
 	st, err := daemon.LoadOrCreateState(offlineState)
 	if err != nil {
 		t.Fatalf("LoadOrCreateState: %v", err)
 	}
-	ioNoRelay := cli.IO{DaemonStatePath: offlineState, ProfilesPath: profilesPath}
+	ioNoRelay := cli.IO{DaemonStatePath: offlineState, ProfilesPath: profilesPath, Version: "0.4.0"}
 	if c, _, _ := runCLI([]string{"token", "create", "--label", "cg", "--prompt"}, ioNoRelay); c == 0 {
 		t.Fatalf("expected --prompt without relayUrl to fail")
 	}
@@ -511,8 +529,13 @@ func TestCLIAgentDXPromptHostUpsertAndAsk(t *testing.T) {
 		t.Fatalf("SaveState: %v", err)
 	}
 	workDir := t.TempDir()
-	c, promptOut, errStr := runCLI([]string{"token", "create", "--label", "cg", "--root", workDir, "--ttl", "1h", "--prompt"}, ioNoRelay)
-	if c != 0 || !strings.Contains(promptOut, "tea-hc host add main --uri-stdin") || !strings.Contains(promptOut, "tea-hc --skill") || !strings.Contains(promptOut, "tea-hc ask") {
+	c, promptOut, errStr := runCLI([]string{"token", "create", "--label", "cg", "--host-name", "My-Work-Mac.local", "--root", workDir, "--ttl", "1h", "--prompt"}, ioNoRelay)
+	if c != 0 ||
+		!strings.Contains(promptOut, "MIN_VER='0.4.0'") ||
+		!strings.Contains(promptOut, "tea-hc host add 'my-work-mac' --uri-stdin") ||
+		!strings.Contains(promptOut, "tea-hc --host 'my-work-mac' doctor --json") ||
+		!strings.Contains(promptOut, "tea-hc --host 'my-work-mac' info --json") ||
+		!strings.Contains(promptOut, "tea-hc --skill") {
 		t.Fatalf("token create --prompt mismatch: code=%d out=%q err=%q", c, promptOut, errStr)
 	}
 

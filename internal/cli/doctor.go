@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/futuretea/tea-hc/internal/daemon"
@@ -47,6 +48,7 @@ type doctorOpts struct {
 	relayURL  string
 	statePath string
 	hcSock    string
+	localOnly bool
 }
 
 func cmdDoctor(ctx context.Context, g globalOpts, args []string, stdio IO) int {
@@ -60,7 +62,7 @@ func cmdDoctor(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	}
 	var report doctorReport
 	exitCode := ExitOK
-	if isClientDoctorMode(g, stdio) {
+	if isClientDoctorMode(g, opts, stdio) {
 		report, exitCode = runClientDoctor(ctx, g, opts, stdio)
 	} else {
 		report, exitCode = runHostDoctor(ctx, g, opts, stdio)
@@ -74,6 +76,7 @@ func parseDoctorArgs(g *globalOpts, args []string, stdio IO) (doctorOpts, int) {
 	fs.StringVar(&opts.relayURL, "relay", "", "override relay wss:// URL for /healthz check")
 	fs.StringVar(&opts.statePath, "state", stdio.DaemonStatePath, "local daemon.json state path")
 	fs.StringVar(&opts.hcSock, "hc-sock", "", "herdr-core Unix socket path override")
+	fs.BoolVar(&opts.localOnly, "local", false, "force local host daemon diagnostics even when remote hosts are saved")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil || len(pos) > 0 {
 		if err == nil {
@@ -84,12 +87,23 @@ func parseDoctorArgs(g *globalOpts, args []string, stdio IO) (doctorOpts, int) {
 	return opts, ExitOK
 }
 
-func isClientDoctorMode(g globalOpts, stdio IO) bool {
+func isClientDoctorMode(g globalOpts, opts doctorOpts, stdio IO) bool {
+	if opts.localOnly {
+		return false
+	}
 	if g.URIStdin || strings.TrimSpace(g.URI) != "" || strings.TrimSpace(g.Host) != "" {
 		return true
 	}
-	return strings.TrimSpace(stdio.Env("TEA_HC_PAIR_URI")) != "" ||
-		strings.TrimSpace(stdio.Env("TEA_HC_HOST")) != ""
+	if strings.TrimSpace(stdio.Env("TEA_HC_PAIR_URI")) != "" || strings.TrimSpace(stdio.Env("TEA_HC_HOST")) != "" {
+		return true
+	}
+	// On pure client machines (e.g. cloud Linux sandboxes with no local daemon.json),
+	// auto-switch to client mode whenever one or more remote hosts have been saved.
+	if _, err := os.Lstat(opts.statePath); err == nil {
+		return false
+	}
+	saved, err := hostclient.NewProfileStore(stdio.ProfilesPath).Load()
+	return err == nil && len(saved) > 0
 }
 
 func runClientDoctor(ctx context.Context, g globalOpts, opts doctorOpts, stdio IO) (doctorReport, int) {
@@ -101,7 +115,7 @@ func runClientDoctor(ctx context.Context, g globalOpts, opts doctorOpts, stdio I
 			Name:   "target",
 			Status: "fail",
 			Detail: scrubSecrets(err.Error(), secrets),
-			Hint:   "Set TEA_HC_PAIR_URI, pass --uri-stdin, or run 'tea-hc hosts'.",
+			Hint:   "Pass --host <alias> (see 'tea-hc hosts'), set TEA_HC_PAIR_URI, or pass --local for local host diagnostics.",
 		})
 		return report, code
 	}

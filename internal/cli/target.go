@@ -123,11 +123,15 @@ func selectSavedHost(known []hostclient.HostProfile, selector string) (hostclien
 	if len(known) == 0 {
 		return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("no target host configured; set TEA_HC_PAIR_URI, pass --uri-stdin, or run 'tea-hc host add <name> --uri-stdin'")
 	}
-	ids := make([]string, 0, len(known))
+	return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("multiple hosts configured (%s); pass --host <alias> or set TEA_HC_HOST (run 'tea-hc hosts' to list)", strings.Join(formatHostLabels(known), ", "))
+}
+
+func formatHostLabels(known []hostclient.HostProfile) []string {
+	names := make([]string, 0, len(known))
 	for _, p := range known {
-		ids = append(ids, p.ID)
+		names = append(names, firstNonEmpty(p.Name, p.ID))
 	}
-	return hostclient.HostProfile{}, nil, ExitUsage, fmt.Errorf("multiple hosts configured (%s); pass --host <id> or set TEA_HC_HOST", strings.Join(ids, ", "))
+	return names
 }
 
 type targetConn struct {
@@ -267,32 +271,40 @@ func reportRPCError(stderr io.Writer, err error, secrets []string) int {
 	}
 	var rpcErr *hostclient.RPCError
 	if errors.As(err, &rpcErr) {
-		switch rpcErr.Code {
-		case "timeout":
-			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitPendingOrTimeout
-		case "token_expired":
-			fmt.Fprintf(stderr, "tea-hc: pairing token expired; create a fresh token with 'tea-hc token create'.\n")
-			return ExitAuth
-		case "forbidden":
-			fmt.Fprintf(stderr, "tea-hc: permission denied: %s\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitError
-		case "invalid_params":
-			fmt.Fprintf(stderr, "tea-hc: invalid request: %s\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitUsage
-		case "disabled":
-			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitError
-		case "tea_unavailable":
-			fmt.Fprintf(stderr, "tea-hc: session is not tea-bound (%s); use terminal commands or start 'tea-hc new --kind tea'.\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitError
-		case "conflict", "tea_rejected", "not_found":
-			fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(rpcErr.Message, secrets))
-			return ExitError
+		if code, ok := reportTypedRPCError(stderr, rpcErr, secrets); ok {
+			return code
 		}
 	}
 	fmt.Fprintf(stderr, "tea-hc: %s\n", scrubSecrets(err.Error(), secrets))
 	return ExitError
+}
+
+func reportTypedRPCError(stderr io.Writer, rpcErr *hostclient.RPCError, secrets []string) (int, bool) {
+	msg := scrubSecrets(rpcErr.Message, secrets)
+	switch rpcErr.Code {
+	case "timeout":
+		fmt.Fprintf(stderr, "tea-hc: %s\n", msg)
+		return ExitPendingOrTimeout, true
+	case "token_expired":
+		fmt.Fprintln(stderr, "tea-hc: pairing token expired; create a fresh token with 'tea-hc token create'.")
+		return ExitAuth, true
+	case "forbidden":
+		fmt.Fprintf(stderr, "tea-hc: permission denied: %s (check 'tea-hc info --json' for granted capabilities and allowedRoots)\n", msg)
+		return ExitError, true
+	case "invalid_params":
+		fmt.Fprintf(stderr, "tea-hc: invalid request: %s\n", msg)
+		return ExitUsage, true
+	case "tea_unavailable":
+		fmt.Fprintf(stderr, "tea-hc: session is not tea-bound (%s); use terminal commands or start 'tea-hc new --kind tea'.\n", msg)
+		return ExitError, true
+	case "agent_unavailable":
+		fmt.Fprintf(stderr, "tea-hc: %s (run 'tea-hc info --json' to check availableAgents on this host)\n", msg)
+		return ExitError, true
+	case "disabled", "agent_error", "conflict", "tea_rejected", "not_found":
+		fmt.Fprintf(stderr, "tea-hc: %s\n", msg)
+		return ExitError, true
+	}
+	return ExitError, false
 }
 
 func writeJSON(w io.Writer, v any) int {

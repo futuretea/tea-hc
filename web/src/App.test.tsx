@@ -534,18 +534,32 @@ describe("Local Host Control (Local Daemon strip & 3-tab HostControlModal)", () 
 
     const roleSelect = within(modal).getByLabelText("Role");
     const execBox = within(modal).getByLabelText("Allow exec") as HTMLInputElement;
+    const termBox = within(modal).getByLabelText("Terminals") as HTMLInputElement;
+    const writeBox = within(modal).getByLabelText("File write") as HTMLInputElement;
+    const agentBox = within(modal).getByLabelText("Agents") as HTMLInputElement;
     const approveBox = within(modal).getByLabelText("Allow approvals") as HTMLInputElement;
     const rootsInput = within(modal).getByLabelText(/Allowed Root Directories/i) as HTMLInputElement;
+
+    // Unchecking Allow exec disables Terminals by default to prevent shell escape.
+    fireEvent.click(execBox);
+    expect(execBox.checked).toBe(false);
+    expect(termBox.checked).toBe(false);
 
     fireEvent.change(roleSelect, { target: { value: "readonly" } });
     expect(execBox.checked).toBe(false);
     expect(execBox.disabled).toBe(true);
+    expect(termBox.checked).toBe(false);
+    expect(writeBox.checked).toBe(false);
+    expect(agentBox.checked).toBe(false);
     expect(approveBox.checked).toBe(false);
     expect(approveBox.disabled).toBe(true);
 
     fireEvent.change(roleSelect, { target: { value: "admin" } });
     expect(execBox.checked).toBe(true);
     expect(execBox.disabled).toBe(true);
+    expect(termBox.checked).toBe(true);
+    expect(writeBox.checked).toBe(true);
+    expect(agentBox.checked).toBe(true);
     expect(approveBox.checked).toBe(true);
     expect(approveBox.disabled).toBe(true);
     expect(rootsInput.disabled).toBe(true);

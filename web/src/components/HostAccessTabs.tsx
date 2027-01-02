@@ -53,67 +53,150 @@ function TokenPrimaryInputs({
   );
 }
 
-function resolveTokenRoleCaps(role: "readonly" | "agent" | "admin", allowExec: boolean, allowApprove: boolean) {
-  if (role === "readonly") return { exec: false, approve: false, editable: false, rootsDisabled: false };
-  if (role === "admin") return { exec: true, approve: true, editable: false, rootsDisabled: true };
-  return { exec: allowExec, approve: allowApprove, editable: true, rootsDisabled: false };
+function sanitizeAlias(raw: string): string {
+  const base = raw.trim().toLowerCase().replace(/\.local$/, "").split(".")[0] ?? "";
+  const slug = base.replace(/[^a-z0-9_]+/g, "-").replace(/^[-_]+|[-_]+$/g, "");
+  return !slug || slug === "local" ? "devbox" : slug.slice(0, 40);
+}
+
+interface AgentCapsState {
+  exec: boolean;
+  terminal: boolean;
+  write: boolean;
+  agent: boolean;
+  approve: boolean;
+}
+
+function resolveTokenRoleCaps(role: "readonly" | "agent" | "admin", s: AgentCapsState) {
+  if (role === "readonly") {
+    return { exec: false, terminal: false, write: false, agent: false, approve: false, editable: false, rootsDisabled: false };
+  }
+  if (role === "admin") {
+    return { exec: true, terminal: true, write: true, agent: true, approve: true, editable: false, rootsDisabled: true };
+  }
+  return { ...s, editable: true, rootsDisabled: false };
+}
+
+function TokenCapCheckboxes({
+  caps,
+  onToggleExec,
+  onChange,
+}: {
+  caps: ReturnType<typeof resolveTokenRoleCaps>;
+  onToggleExec: (checked: boolean) => void;
+  onChange: (patch: Partial<AgentCapsState>) => void;
+}) {
+  return (
+    <div className="token-perms-row">
+      <label className="checkbox-inline">
+        <input type="checkbox" checked={caps.exec} disabled={!caps.editable} onChange={(e) => onToggleExec(e.target.checked)} />
+        <span>Allow exec</span>
+      </label>
+      <label className="checkbox-inline">
+        <input type="checkbox" checked={caps.terminal} disabled={!caps.editable} onChange={(e) => onChange({ terminal: e.target.checked })} />
+        <span>Terminals</span>
+      </label>
+      <label className="checkbox-inline">
+        <input type="checkbox" checked={caps.write} disabled={!caps.editable} onChange={(e) => onChange({ write: e.target.checked })} />
+        <span>File write</span>
+      </label>
+      <label className="checkbox-inline">
+        <input type="checkbox" checked={caps.agent} disabled={!caps.editable} onChange={(e) => onChange({ agent: e.target.checked })} />
+        <span>Agents</span>
+      </label>
+      <label className="checkbox-inline">
+        <input type="checkbox" checked={caps.approve} disabled={!caps.editable} onChange={(e) => onChange({ approve: e.target.checked })} />
+        <span>Allow approvals</span>
+      </label>
+    </div>
+  );
+}
+
+function TokenAliasAndRootsRow({
+  hostAlias,
+  defaultHostAlias,
+  rootsRaw,
+  rootsDisabled,
+  onHostAlias,
+  onRoots,
+}: {
+  hostAlias: string;
+  defaultHostAlias: string;
+  rootsRaw: string;
+  rootsDisabled: boolean;
+  onHostAlias: (v: string) => void;
+  onRoots: (v: string) => void;
+}) {
+  return (
+    <div className="token-form-row">
+      <div className="form-field">
+        <label className="field-label" htmlFor="tok-alias">Host Alias (for --host)</label>
+        <input id="tok-alias" className="text-input mono" value={hostAlias} onChange={(e) => onHostAlias(e.target.value)} placeholder={sanitizeAlias(defaultHostAlias)} />
+      </div>
+      <div className="form-field">
+        <label className="field-label" htmlFor="tok-roots">Allowed Root Directories (Optional, comma-separated)</label>
+        <input id="tok-roots" className="text-input mono" value={rootsDisabled ? "" : rootsRaw} disabled={rootsDisabled} onChange={(e) => onRoots(e.target.value)} placeholder={rootsDisabled ? "Not applicable — admin tokens have full host access" : "/Users/me/dev/project"} />
+      </div>
+    </div>
+  );
 }
 
 function TokenCreateForm({
+  defaultHostAlias,
   busy,
   hasRelay,
   onCreate,
 }: {
+  defaultHostAlias: string;
   busy: boolean;
   hasRelay: boolean;
   onCreate: (input: CreateAgentTokenInput) => Promise<void>;
 }) {
   const [label, setLabel] = useState("chatgpt");
+  const [hostAlias, setHostAlias] = useState(() => sanitizeAlias(defaultHostAlias));
   const [role, setRole] = useState<"readonly" | "agent" | "admin">("agent");
   const [rootsRaw, setRootsRaw] = useState("");
   const [ttlSeconds, setTtlSeconds] = useState(604800);
-  const [allowExec, setAllowExec] = useState(true);
-  const [allowApprove, setAllowApprove] = useState(false);
-  const caps = resolveTokenRoleCaps(role, allowExec, allowApprove);
+  const [capState, setCapState] = useState<AgentCapsState>({ exec: true, terminal: true, write: true, agent: true, approve: false });
+  const caps = resolveTokenRoleCaps(role, capState);
 
+  const toggleExec = (checked: boolean) => setCapState((p) => ({ ...p, exec: checked, terminal: checked ? p.terminal : false }));
+  const patchCaps = (patch: Partial<AgentCapsState>) => setCapState((p) => ({ ...p, ...patch }));
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     const allowedRoots = caps.rootsDisabled ? [] : rootsRaw.split(",").map((s) => s.trim()).filter(Boolean);
-    void onCreate({ label: label.trim() || "agent", role, allowedRoots, allowExec: caps.exec, allowApprove: caps.approve, ttlSeconds });
+    void onCreate({
+      label: label.trim() || "agent", hostAlias: sanitizeAlias(hostAlias || defaultHostAlias), role, allowedRoots,
+      allowExec: caps.exec, allowTerminal: caps.terminal, allowWrite: caps.write, allowAgent: caps.agent, allowApprove: caps.approve, ttlSeconds,
+    });
   };
 
   return (
     <form className="token-create-card" onSubmit={submit}>
       <TokenPrimaryInputs label={label} role={role} ttlSeconds={ttlSeconds} onLabel={setLabel} onRole={setRole} onTTL={setTtlSeconds} />
-      <div className="form-field">
-        <label className="field-label" htmlFor="tok-roots">Allowed Root Directories (Optional, comma-separated)</label>
-        <input
-          id="tok-roots"
-          className="text-input mono"
-          value={caps.rootsDisabled ? "" : rootsRaw}
-          disabled={caps.rootsDisabled}
-          onChange={(e) => setRootsRaw(e.target.value)}
-          placeholder={caps.rootsDisabled ? "Not applicable — admin tokens have full host access" : "/Users/me/dev/project"}
-        />
-      </div>
+      <TokenAliasAndRootsRow hostAlias={hostAlias} defaultHostAlias={defaultHostAlias} rootsRaw={rootsRaw} rootsDisabled={caps.rootsDisabled} onHostAlias={setHostAlias} onRoots={setRootsRaw} />
       <div className="token-form-footer">
-        <div className="token-perms-row">
-          <label className="checkbox-inline">
-            <input type="checkbox" checked={caps.exec} disabled={!caps.editable} onChange={(e) => setAllowExec(e.target.checked)} />
-            <span>Allow exec</span>
-          </label>
-          <label className="checkbox-inline">
-            <input type="checkbox" checked={caps.approve} disabled={!caps.editable} onChange={(e) => setAllowApprove(e.target.checked)} />
-            <span>Allow approvals</span>
-          </label>
-        </div>
-        <button type="submit" className="btn-primary btn-sm" disabled={busy || !hasRelay}>
-          {busy ? "Creating..." : "Create & Copy Agent Prompt"}
-        </button>
+        <TokenCapCheckboxes caps={caps} onToggleExec={toggleExec} onChange={patchCaps} />
+        <button type="submit" className="btn-primary btn-sm" disabled={busy || !hasRelay}>{busy ? "Creating..." : "Create & Copy Agent Prompt"}</button>
       </div>
+      <p className="field-helper">
+        Permission boundary: <code>readonly</code> blocks all writes, shells, and agents; <code>Allowed Roots</code> restricts file transfers and starting <code>cwd</code> (not an OS chroot).
+      </p>
       {!hasRelay && <p className="field-helper">Configure a Relay URL in Service & Relay first so remote agents can connect.</p>}
     </form>
   );
+}
+
+function summarizeTokenCaps(t: TokenSummary): string {
+  if (t.role === "readonly") return "read";
+  const entries: Array<[boolean, string]> = [
+    [t.allowExec, "exec"],
+    [t.allowTerminal ?? t.allowExec, "term"],
+    [t.allowWrite ?? true, "write"],
+    [t.allowAgent ?? true, "agent"],
+    [t.allowApprove, "approve"],
+  ];
+  return entries.filter(([on]) => on).map(([, name]) => name).join(",") || "read";
 }
 
 function TokenRow({
@@ -129,7 +212,7 @@ function TokenRow({
   onStartConfirm: () => void;
   onRevoke: () => void;
 }) {
-  const caps = [t.allowExec ? "exec" : "", t.allowApprove ? "approve" : ""].filter(Boolean).join(",") || "read";
+  const caps = summarizeTokenCaps(t);
   const roots = t.allowedRoots?.length ? t.allowedRoots.join(", ") : "*";
   return (
     <tr>
@@ -214,6 +297,7 @@ function DevicePairingCard({
 
 export function AgentAccessTab({
   tokens,
+  defaultHostAlias = "",
   hasRelay,
   busy,
   lastCopy,
@@ -223,6 +307,7 @@ export function AgentAccessTab({
   onRevoke,
 }: {
   tokens: TokenSummary[];
+  defaultHostAlias?: string;
   hasRelay: boolean;
   busy: boolean;
   lastCopy: CreateAgentTokenCopyResult | null;
@@ -236,7 +321,7 @@ export function AgentAccessTab({
     <div className="host-tab-body">
       <DevicePairingCard hasRelay={hasRelay} busy={busy} lastDeviceCopy={lastDeviceCopy} onCopyDeviceURI={onCopyDeviceURI} />
       <div className="section-mini-title">AI Agent Access (Scoped Tokens)</div>
-      <TokenCreateForm busy={busy} hasRelay={hasRelay} onCreate={onCreate} />
+      <TokenCreateForm defaultHostAlias={defaultHostAlias} busy={busy} hasRelay={hasRelay} onCreate={onCreate} />
       {lastCopy && (
         <div className="host-callout callout-ok" role="status" data-testid="token-copy-banner">
           <span>{lastCopy.message}</span>

@@ -409,7 +409,7 @@ func (d *Daemon) handleClientPTYFrame(cs *clientSession, pt []byte) {
 		d.removeClientSessionIfSame(cs.id, cs)
 		return
 	}
-	if cs.policy.Role == RoleReadOnly {
+	if cs.policy.Role == RoleReadOnly || !cs.policy.AllowTerminal {
 		return
 	}
 	termChanID, sub, payload, err := proto.DecodePTYFrame(pt)

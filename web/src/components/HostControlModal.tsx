@@ -183,6 +183,7 @@ function HostModalBody({
       {tab === "access" && (
         <AgentAccessTab
           tokens={data.tokens}
+          defaultHostAlias={data.snapshot.hostInfo?.hostname ?? ""}
           hasRelay={Boolean(data.snapshot.service.relayUrl)}
           busy={data.busy}
           lastCopy={data.lastCopy}

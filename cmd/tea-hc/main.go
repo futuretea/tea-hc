@@ -122,6 +122,7 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 		NotifySink:      sink,
 		AuditLogger:     auditLogger,
 		AuditLogPath:    cleanAuditPath,
+		Version:         appVersion,
 		Logger:          logger,
 	}, *preventSleep, nil
 }

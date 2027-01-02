@@ -45,6 +45,10 @@ func rpcTimeoutFor(method string, params json.RawMessage) time.Duration {
 		var p proto.HostExecParams
 		_ = json.Unmarshal(params, &p)
 		return clampBlockingTimeout(p.TimeoutSec, 60)
+	case "agent.ask":
+		var p proto.AgentAskParams
+		_ = json.Unmarshal(params, &p)
+		return clampBlockingTimeout(p.TimeoutSec, 180)
 	default:
 		return defaultRPCTimeout
 	}

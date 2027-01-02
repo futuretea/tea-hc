@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/futuretea/tea-hc/internal/daemon/agents"
 	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/notify"
@@ -110,6 +111,8 @@ type Options struct {
 	NotifySink       notify.Sink
 	AuditLogger      audit.Logger
 	AuditLogPath     string
+	AgentRegistry    *agents.Registry
+	Version          string
 	Logger           *slog.Logger
 }
 
@@ -127,6 +130,7 @@ type Daemon struct {
 	log              *slog.Logger
 	hc               HCBackend
 	bridge           *teabridge.Server
+	agents           *agents.Registry
 	sink             notify.Sink
 	audit            audit.Logger
 	stateMu          sync.RWMutex
@@ -167,19 +171,19 @@ type Daemon struct {
 	clients   map[string]*clientSession
 }
 
+func defaultStr(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
+}
+
 func normalizeOptions(opts Options) Options {
-	if opts.StatePath == "" {
-		opts.StatePath = DefaultStatePath()
-	}
-	if opts.BridgeSockPath == "" {
-		opts.BridgeSockPath = teabridge.DefaultSocketPath()
-	}
-	if opts.LocalListenAddr == "" {
-		opts.LocalListenAddr = "127.0.0.1:0"
-	}
-	if opts.TeaBinary == "" {
-		opts.TeaBinary = "tea"
-	}
+	opts.StatePath = defaultStr(opts.StatePath, DefaultStatePath())
+	opts.BridgeSockPath = defaultStr(opts.BridgeSockPath, teabridge.DefaultSocketPath())
+	opts.LocalListenAddr = defaultStr(opts.LocalListenAddr, "127.0.0.1:0")
+	opts.TeaBinary = defaultStr(opts.TeaBinary, "tea")
+	opts.Version = defaultStr(opts.Version, daemonVersion)
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = defaultHandshakeTimeout
 	}
@@ -218,10 +222,16 @@ func New(opts Options) (*Daemon, error) {
 		hostname = "localhost"
 	}
 
+	reg := opts.AgentRegistry
+	if reg == nil {
+		reg = agents.DefaultRegistry(opts.TeaBinary)
+	}
+
 	d := &Daemon{
 		opts:             opts,
 		log:              opts.Logger,
 		hc:               backend,
+		agents:           reg,
 		sink:             opts.NotifySink,
 		audit:            opts.AuditLogger,
 		state:            st,

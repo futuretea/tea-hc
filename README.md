@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/insta
 
 ## Features
 
-- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`) and optionally `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Supports scoped revocable pairing tokens (`tea-hc token create|ls|revoke` with `readonly`/`agent`/`admin` roles, `allowedRoots`, `--no-exec`, `--allow-approve`, and `--ttl`), `0600` rotated JSONL audit logging (`--audit-log`), and chunked SHA-256 verified file transfers (`tea-hc cp`).
-- **Headless static CLI & MCP (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), `tea-hc doctor`, `tea-hc cp`, `tea-hc mcp` (thin stdio MCP server), `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), and structured `tea` commands (`history`, `abort`, `respond`).
+- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`), `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check), and extensible non-interactive coding agent adapters (`codex`, `kimi`, `agy`, `claude`, `acpx` ACP) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Supports scoped revocable pairing tokens (`tea-hc token create|ls|revoke` with `readonly`/`agent`/`admin` roles, `allowedRoots`, fine-grained `--no-exec` / `--no-terminal` / `--no-write` / `--no-agent` / `--allow-approve`, and `--ttl`), `0600` rotated JSONL audit logging (`--audit-log`), and chunked SHA-256 verified file transfers (`tea-hc cp`).
+- **Headless static CLI & MCP (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting multi-host aliases (`host add <alias> [--overwrite]`, explicit `--host <alias>`), stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), smart remote/local `tea-hc doctor`, `tea-hc cp`, `tea-hc mcp` (thin stdio MCP server), `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), and unified agent delegation (`ask --agent <tea|codex|kimi|agy|claude|acp:<name>|auto>`, `history`, `abort`, `respond`).
 - **Desktop client (`tea-hc`)**: built on `github.com/egoist/mygo` WebView mode with an embedded React + TypeScript + `xterm.js` frontend decoupled via `TeaHcTransport`.
 - **Pairing (`tea-hc pair`)**: prints or rotates (`--rotate`) `tea-hc://connect?u=...&k=...` URIs backed by `0600` symlink-safe `daemon.json`.
 
@@ -42,33 +42,43 @@ tea-hc audit -n 25
 tea-hc doctor
 
 # 3. Pair another device or generate a one-paste onboarding prompt for an AI Agent
+#    (--host-name defaults to sanitized hostname; use fine-grained flags as needed)
 tea-hc pair
-tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 168h --prompt --copy
+tea-hc token create --label chatgpt --role agent --root /srv/work --ttl 168h --host-name dev-linux --prompt --copy
+tea-hc token create --label auditor --role readonly --root /srv/work --ttl 24h --prompt --copy
 tea-hc token ls
 tea-hc token revoke <tokenId> --yes
 ```
 
-> **Security boundary note**: `allowedRoots` is enforced strictly on `file.stat`/`file.get`/`file.put`, `host.exec` `cwd`, and `session.create` `cwd`. Because `hc` runs processes under the host OS user (not a container/chroot), use `--role readonly` (or OS-level user isolation) when strict filesystem sandboxing is required.
+> **Security boundary note**:
+> - `--role readonly` is **true read-only**: only `host.info`, `sessions.list`, `terminal.read`, `session.history`, `file.stat`, and `file.get` are allowed (zero file writes, zero `host.exec`, zero shell terminals/PTY input, zero agent runs).
+> - On `--role agent`, capabilities (`exec`, `terminal`, `file.write`, `agent`, `approve`) are enforced consistently across Daemon RPC, CLI, MCP, and Desktop UI. `--no-exec` also disables shell terminal creation and PTY/input control unless `--allow-terminal` is explicitly granted.
+> - `--root` (`allowedRoots`) is enforced strictly on `file.stat`/`file.get`/`file.put` (with symlink refusal) and as the required starting `cwd` for `host.exec`, `session.create`, and `agent.ask`. Because commands and agents run under the host OS user (not a chroot/container), use `--role readonly` (or `--no-exec --no-terminal --no-agent` / OS user isolation) when strict filesystem sandboxing is required.
 
-Upgrading a running host daemon in place: `curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh -s -- --restart`. Manual service templates remain available in [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist).
+Upgrading a running host daemon in place: `curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh -s -- --restart` (or pass `--min-version 0.4.0` to skip download when already up to date). Manual service templates remain available in [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist).
 
-## Ephemeral Agent / ChatGPT Linux Shell Quickstart
+## Ephemeral Agent / ChatGPT Linux Shell Quickstart (Multi-Host)
 
-For ChatGPT Skills, Codex, Claude, or other AI agents, use the bundled Agent Skill at [skills/tea-hc/SKILL.md](skills/tea-hc/SKILL.md) (also packaged as `tea-hc-skill.zip` via `make skill-zip` / GitHub Releases, and embedded verbatim in `tea-hc --skill`).
+For ChatGPT Skills, Dots, Codex, Claude, or other AI agents, use the bundled Agent Skill at [skills/tea-hc/SKILL.md](skills/tea-hc/SKILL.md) (also packaged as `tea-hc-skill.zip` via `make skill-zip` / GitHub Releases, and embedded verbatim in `tea-hc --skill`).
 
 ```bash
-# Save default host once (idempotent; persists 0600 hosts.json across subshells)
-printf '%s' 'tea-hc://connect?...' | tea-hc host add main --uri-stdin >/dev/null
+# Save each host under a distinct alias (idempotent for same URI; refuses conflict without --overwrite)
+printf '%s' 'tea-hc://connect?...' | tea-hc host add dev-mac --uri-stdin >/dev/null
+printf '%s' 'tea-hc://connect?...' | tea-hc host add gpu-box --uri-stdin >/dev/null
 
-tea-hc info --json
-tea-hc exec --cwd /srv/app -- git status -s
-tea-hc ask --cwd /srv/app "Summarize failing tests and propose a minimal fix"
-tea-hc cp ./patch.diff :/srv/app/patch.diff --overwrite --json
-tea-hc ls --json
-tea-hc new --cwd /srv/app --name tests -- go test ./...
-tea-hc wait hc:t1 --timeout 180s --json
-tea-hc read hc:tests --lines 50
-tea-hc kill hc:t1 --yes
+# Always pass --host <alias> in multi-host setups
+tea-hc hosts --json
+tea-hc --host dev-mac doctor --json
+tea-hc --host dev-mac info --json
+tea-hc --host dev-mac exec --cwd /srv/app -- git status -s
+tea-hc --host dev-mac ask --agent auto --cwd /srv/app --json "Summarize failing tests and propose a minimal fix"
+tea-hc --host dev-mac ask --agent codex --cwd /srv/app --json "Review internal/auth"
+tea-hc --host dev-mac cp ./patch.diff :/srv/app/patch.diff --overwrite --json
+tea-hc --host dev-mac ls --json
+tea-hc --host dev-mac new --cwd /srv/app --name tests -- go test ./...
+tea-hc --host dev-mac wait hc:t1 --timeout 180s --json
+tea-hc --host dev-mac read hc:tests --lines 50
+tea-hc --host dev-mac kill hc:t1 --yes
 tea-hc --skill
 ```
 

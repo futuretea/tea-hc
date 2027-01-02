@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-hc/internal/proto"
+	"github.com/futuretea/tea-hc/internal/transcript"
 )
 
 const (
@@ -210,6 +211,57 @@ func emitWaitResult(g globalOpts, id string, raw json.RawMessage, stdio IO) int 
 	}
 	if res.Reason == "timeout" && !res.Ended {
 		return ExitPendingOrTimeout
+	}
+	return ExitOK
+}
+
+func cmdHistory(ctx context.Context, g globalOpts, args []string, stdio IO) int {
+	if hasHelpFlag(args) {
+		fmt.Fprint(stdio.Stdout, subcommandHelp["history"])
+		return ExitOK
+	}
+	fs := newSubFlagSet("history", &g, stdio.Stderr)
+	limit := fs.Int("limit", 30, "maximum entries to fetch")
+	before := fs.String("before", "", "pagination cursor")
+	pos, err := parseFlexFlags(fs, args)
+	if err != nil || len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
+		if err == nil {
+			fmt.Fprintln(stdio.Stderr, "tea-hc history: single session ID required")
+		}
+		return ExitUsage
+	}
+	id := normalizeSessionID(pos[0])
+	tc, code := connectTarget(ctx, stdio, g)
+	if code != ExitOK {
+		return code
+	}
+	defer tc.client.Close()
+
+	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
+	defer cancel()
+	raw, err := tc.client.Request(rctx, "session.history", proto.SessionHistoryParams{
+		SessionID:    id,
+		BeforeCursor: strings.TrimSpace(*before),
+		Limit:        *limit,
+	})
+	if err != nil {
+		return reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	return emitHistoryResult(g, raw, stdio)
+}
+
+func emitHistoryResult(g globalOpts, raw json.RawMessage, stdio IO) int {
+	if g.JSON {
+		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
+		return ExitOK
+	}
+	var page transcript.Page
+	if err := json.Unmarshal(raw, &page); err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc history: invalid response: %v\n", err)
+		return ExitError
+	}
+	for _, e := range page.Entries {
+		fmt.Fprintf(stdio.Stdout, "[%s] %s\n", e.Role, strings.TrimSpace(e.Text))
 	}
 	return ExitOK
 }
