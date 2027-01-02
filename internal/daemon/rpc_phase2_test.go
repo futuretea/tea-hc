@@ -902,3 +902,128 @@ func TestDaemonFineGrainedCapabilitiesAndAgentAsk(t *testing.T) {
 		t.Fatalf("unexpected agent.ask result: %s", rawAsk)
 	}
 }
+
+func TestDaemonSessionListFilteringRemoveAndOSC7501Status(t *testing.T) {
+	dir := shortTempDir(t)
+	workDir := filepath.Join(dir, "work")
+	_ = os.MkdirAll(workDir, 0o700)
+	exitZero := 0
+	fakeHC := &fakeHCBackend{
+		terms: []hcclient.Terminal{
+			{
+				Address: "live1",
+				Title:   "codex",
+				Cwd:     workDir,
+				Cols:    100,
+				Rows:    30,
+				State:   "live",
+				Status:  json.RawMessage(`{"state":"blocked","kind":"permission","app":"codex","msg":"Allow git push?"}`),
+			},
+			{
+				Address:  "done1",
+				Title:    "old-shell",
+				Cwd:      workDir,
+				Cols:     80,
+				Rows:     24,
+				State:    "finished",
+				ExitCode: &exitZero,
+			},
+		},
+	}
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      fakeHC,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	adminClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID: "local", LocalURL: d.LocalURL(), ConnectCode: d.StateSnapshot().ConnectCode, IsLocal: true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial admin: %v", err)
+	}
+	defer adminClient.Close()
+
+	// Wait briefly for initial subscribe snapshot.
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. host.info distinguishes live terminalCount=1 vs finishedCount=1 and reports hcVersion.
+	rawInfo, err := adminClient.Request(ctx, "host.info", nil)
+	if err != nil {
+		t.Fatalf("host.info: %v", err)
+	}
+	var info proto.HostInfo
+	_ = json.Unmarshal(rawInfo, &info)
+	if info.TerminalCount != 1 || info.FinishedCount != 1 || info.HCVersion != "0.1.23" {
+		t.Fatalf("unexpected host.info counts/version: %+v", info)
+	}
+
+	// 2. Default sessions.list returns active-only with OSC 7501 HCStatus preserved.
+	rawList, err := adminClient.Request(ctx, "sessions.list", nil)
+	if err != nil {
+		t.Fatalf("sessions.list: %v", err)
+	}
+	var activeList struct {
+		Sessions []proto.SessionItem `json:"sessions"`
+	}
+	_ = json.Unmarshal(rawList, &activeList)
+	if len(activeList.Sessions) != 1 || activeList.Sessions[0].ID != "hc:live1" {
+		t.Fatalf("expected only active hc:live1, got %+v", activeList.Sessions)
+	}
+	s0 := activeList.Sessions[0]
+	if s0.Status != "blocked" || s0.HCStatus == nil || s0.HCStatus.Kind != "permission" || s0.HCStatus.Msg != "Allow git push?" {
+		t.Fatalf("expected OSC 7501 blocked(permission) status, got %+v", s0)
+	}
+
+	// 3. sessions.list({all:true}) returns both active and finished sessions.
+	rawAll, err := adminClient.Request(ctx, "sessions.list", proto.SessionsListParams{All: true})
+	if err != nil {
+		t.Fatalf("sessions.list all: %v", err)
+	}
+	var allList struct {
+		Sessions []proto.SessionItem `json:"sessions"`
+	}
+	_ = json.Unmarshal(rawAll, &allList)
+	if len(allList.Sessions) != 2 {
+		t.Fatalf("expected 2 sessions with all=true, got %+v", allList.Sessions)
+	}
+
+	// 4. session.rm removes finished terminal cleanly and blocks readonly tokens.
+	if _, err := adminClient.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "ro-rm", Role: daemon.RoleReadOnly, AllowedRoots: []string{workDir},
+	}); err != nil {
+		t.Fatalf("create readonly: %v", err)
+	}
+	roCode := d.StateSnapshot().Tokens[0].ConnectCode
+	roClient, _, err := hostclient.DialOneShot(ctx, hostclient.HostProfile{
+		ID: "ro", LocalURL: d.LocalURL() + "?room=" + mustRoutingToken(t, roCode), ConnectCode: roCode, IsLocal: true,
+	}, hostclient.ClientOptions{})
+	if err != nil {
+		t.Fatalf("dial ro: %v", err)
+	}
+	defer roClient.Close()
+	if _, err := roClient.Request(ctx, "session.rm", proto.SessionIDParams{SessionID: "hc:done1"}); err == nil {
+		t.Fatalf("expected readonly session.rm to be forbidden")
+	}
+
+	if _, err := adminClient.Request(ctx, "session.rm", proto.SessionIDParams{SessionID: "hc:done1"}); err != nil {
+		t.Fatalf("admin session.rm: %v", err)
+	}
+	rawAll2, _ := adminClient.Request(ctx, "sessions.list", proto.SessionsListParams{All: true})
+	var allList2 struct {
+		Sessions []proto.SessionItem `json:"sessions"`
+	}
+	_ = json.Unmarshal(rawAll2, &allList2)
+	if len(allList2.Sessions) != 1 || allList2.Sessions[0].ID != "hc:live1" {
+		t.Fatalf("expected hc:done1 removed after session.rm, got %+v", allList2.Sessions)
+	}
+}

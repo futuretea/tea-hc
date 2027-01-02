@@ -121,7 +121,7 @@ func runAskFlow(ctx context.Context, tc *targetConn, g globalOpts, opts askOpts,
 		}
 		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = tc.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid})
+		_, _ = tc.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid, Remove: true})
 	}
 	defer func() { cleanupSession() }()
 
@@ -169,7 +169,7 @@ func createAndBindTeaSession(ctx context.Context, tc *targetConn, g globalOpts, 
 	sid := created.Session.ID
 	if err := waitForTeaBound(ctx, tc, g, sid); err != nil {
 		kctx, kcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = tc.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid})
+		_, _ = tc.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid, Remove: true})
 		kcancel()
 		fmt.Fprintf(stdio.Stderr, "tea-hc ask: %s\n", scrubSecrets(err.Error(), tc.secrets))
 		return "", ExitError
@@ -185,7 +185,7 @@ func waitForTeaBound(ctx context.Context, tc *targetConn, g globalOpts, sid stri
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		rctx, cancel := context.WithTimeout(ctx, min(time.Until(deadline), defaultRPCTimeout))
-		raw, err := tc.client.Request(rctx, "sessions.list", nil)
+		raw, err := tc.client.Request(rctx, "sessions.list", proto.SessionsListParams{All: true})
 		cancel()
 		if err == nil {
 			bound, exited := inspectTeaBindState(raw, sid)

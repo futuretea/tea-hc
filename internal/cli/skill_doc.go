@@ -42,7 +42,8 @@ CORE COMMANDS (herdr-only & agents)
   keys                 Send named keys (enter, esc, tab, ctrl+c, ...) to a terminal
   interrupt            Interrupt a running terminal process
   wait                 Wait for terminal idle, exit, or output substring
-  kill                 Terminate a terminal (requires --yes)
+  kill                 Terminate a terminal (requires --yes; --rm also removes finished record)
+  rm                   Remove a finished terminal record (requires --yes)
 
 AGENT SESSION COMMANDS
   ask                  Delegate a coding task to a remote agent (--agent tea|codex|kimi|agy|claude|acp:<name>|auto)
@@ -84,10 +85,11 @@ var subcommandHelp = map[string]string{
 	"mcp":       "Usage: tea-hc mcp [--host <alias>] (or env TEA_HC_PAIR_URI)\n",
 	"hosts":     "Usage: tea-hc hosts [--json]\n",
 	"host":      "Usage:\n  tea-hc host add <alias> (--uri-stdin | --uri <uri> | env TEA_HC_PAIR_URI) [--overwrite] [--json]\n  tea-hc host rm <alias|id> --yes [--json]\n",
-	"ls":        "Usage: tea-hc ls [--host <alias>] [--json]\n",
+	"ls":        "Usage: tea-hc ls [--all] [--host <alias>] [--json]\n",
 	"ask":       "Usage: tea-hc ask [--agent tea|codex|kimi|agy|claude|acp:<name>|auto] [--model <id>] [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
 	"new":       "Usage: tea-hc new [--kind shell|tea] [--cwd <dir>] [--name <name>] [--cmd <line> | -- <argv...>] [--json]\n",
-	"kill":      "Usage: tea-hc kill <id> --yes [--json]\n",
+	"kill":      "Usage: tea-hc kill <id> --yes [--rm] [--json]\n",
+	"rm":        "Usage: tea-hc rm <id> --yes [--json]\n",
 	"exec":      "Usage: tea-hc exec [--cwd <dir>] [--stdin] [--timeout <dur>] [--json] (--cmd <line> | -- <argv...>)\n",
 	"read":      "Usage: tea-hc read <id> [--lines <N>] [--json]\n",
 	"send":      "Usage: tea-hc send <id> (<text> | --stdin) [--mode auto|tea|terminal] [--deliver steer|followUp] [--wait] [--force] [--if idle|working] [--timeout <dur>] [--json]\n",

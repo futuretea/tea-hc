@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 		"sessions.list":        d.rpcSessionsList,
 		"session.create":       d.rpcSessionCreate,
 		"session.kill":         d.rpcSessionKill,
+		"session.rm":           d.rpcSessionRemove,
 		"session.history":      d.rpcSessionHistory,
 		"session.prompt":       d.rpcSessionPrompt,
 		"session.abort":        d.rpcSessionAbort,
@@ -120,10 +122,15 @@ func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method stri
 
 func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
 	items := filterSessionsForPolicy(d.buildSessionsSnapshot(), cs.policy)
-	teaCount := 0
+	teaCount, liveCount, finishedCount := 0, 0, 0
 	for _, it := range items {
 		if it.TeaBound {
 			teaCount++
+		}
+		if it.Status == "exited" && !it.TeaBound {
+			finishedCount++
+		} else {
+			liveCount++
 		}
 	}
 	activeClients := 0
@@ -136,8 +143,10 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 		HostID:          d.state.HostID,
 		Hostname:        d.hostname,
 		HCConnected:     d.hcOnline.Load(),
+		HCVersion:       d.currentHCVersion(),
 		TeaCount:        teaCount,
-		TerminalCount:   len(items),
+		TerminalCount:   liveCount,
+		FinishedCount:   finishedCount,
 		ActiveClients:   activeClients,
 		Version:         d.opts.Version,
 		Role:            cs.policy.Role,
@@ -148,8 +157,18 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 	}, nil, nil
 }
 
-func (d *Daemon) rpcSessionsList(_ context.Context, cs *clientSession, _ json.RawMessage) (any, func(bool), *proto.RPCError) {
-	return map[string]any{"sessions": filterSessionsForPolicy(d.buildSessionsSnapshot(), cs.policy)}, nil, nil
+func (d *Daemon) rpcSessionsList(_ context.Context, cs *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {
+	var p proto.SessionsListParams
+	if trimmed := bytes.TrimSpace(params); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &p); err != nil {
+			return nil, nil, &proto.RPCError{Code: "invalid_params", Message: err.Error()}
+		}
+	}
+	items := filterSessionsForPolicy(d.buildSessionsSnapshot(), cs.policy)
+	if !p.All {
+		items = filterActiveSessions(items)
+	}
+	return map[string]any{"sessions": items}, nil, nil
 }
 
 func filterSessionsForPolicy(items []proto.SessionItem, p ClientPolicy) []proto.SessionItem {
@@ -231,10 +250,15 @@ func (d *Daemon) rpcSessionKill(ctx context.Context, _ *clientSession, params js
 	if !strings.HasPrefix(p.SessionID, "hc:") {
 		return nil, nil, &proto.RPCError{Code: "unsupported", Message: "cannot kill standalone tea session via hc"}
 	}
-	if err := d.hc.KillTerminal(ctx, strings.TrimPrefix(p.SessionID, "hc:")); err != nil {
+	addr := strings.TrimPrefix(p.SessionID, "hc:")
+	if err := d.hc.KillTerminal(ctx, addr); err != nil {
 		return nil, nil, &proto.RPCError{Code: "hc_error", Message: err.Error()}
 	}
-	return map[string]any{"ok": true}, nil, nil
+	removed := false
+	if p.Remove {
+		removed = d.tryRemoveTerminal(ctx, addr)
+	}
+	return map[string]any{"ok": true, "removed": removed}, nil, nil
 }
 
 func (d *Daemon) rpcSessionHistory(_ context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {

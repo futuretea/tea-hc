@@ -35,6 +35,8 @@ type HCBackend interface {
 	ListTerminals(ctx context.Context) ([]hcclient.Terminal, error)
 	RunTerminal(ctx context.Context, params hcclient.RunParams) (hcclient.Terminal, error)
 	KillTerminal(ctx context.Context, address string) error
+	RemoveTerminal(ctx context.Context, address string) error
+	ServerStatus(ctx context.Context) (hcclient.ServerStatusResult, error)
 	Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error)
 	Attach(ctx context.Context, address string, cols, rows uint16, history int) (PTYHandle, hcclient.Terminal, error)
 	ReadTerminal(ctx context.Context, params hcclient.ReadParams) (hcclient.ReadResult, error)
@@ -57,8 +59,10 @@ func (r realHCBackend) RunTerminal(ctx context.Context, params hcclient.RunParam
 	return r.c.RunTerminal(ctx, params)
 }
 
-func (r realHCBackend) KillTerminal(ctx context.Context, address string) error {
-	return r.c.KillTerminal(ctx, address)
+func (r realHCBackend) KillTerminal(ctx context.Context, addr string) error   { return r.c.KillTerminal(ctx, addr) }
+func (r realHCBackend) RemoveTerminal(ctx context.Context, addr string) error { return r.c.RemoveTerminal(ctx, addr) }
+func (r realHCBackend) ServerStatus(ctx context.Context) (hcclient.ServerStatusResult, error) {
+	return r.c.ServerStatus(ctx)
 }
 
 func (r realHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
@@ -159,6 +163,7 @@ type Daemon struct {
 
 	projMu    sync.RWMutex
 	terminals map[string]hcclient.Terminal
+	hcVersion string
 
 	ownerMu        sync.RWMutex
 	createdByToken map[string]string
@@ -396,6 +401,7 @@ func (d *Daemon) runHCWatchLoop() {
 			continue
 		}
 		d.hcOnline.Store(true)
+		d.refreshHCVersion()
 		d.replaceTerminals(terms)
 		d.broadcastEvent("hc.status", map[string]any{"connected": true})
 		d.broadcastSessionsSnapshot()
@@ -407,6 +413,24 @@ func (d *Daemon) runHCWatchLoop() {
 		d.hcOnline.Store(false)
 		d.broadcastEvent("hc.status", map[string]any{"connected": false})
 	}
+}
+
+func (d *Daemon) refreshHCVersion() {
+	sctx, cancel := context.WithTimeout(d.ctx, 2*time.Second)
+	defer cancel()
+	st, err := d.hc.ServerStatus(sctx)
+	if err != nil || strings.TrimSpace(st.Version) == "" {
+		return
+	}
+	d.projMu.Lock()
+	d.hcVersion = strings.TrimSpace(st.Version)
+	d.projMu.Unlock()
+}
+
+func (d *Daemon) currentHCVersion() string {
+	d.projMu.RLock()
+	defer d.projMu.RUnlock()
+	return d.hcVersion
 }
 
 func (d *Daemon) handleHCSubscribeError() {

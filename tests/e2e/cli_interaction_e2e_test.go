@@ -306,7 +306,11 @@ func (noopHCBackend) ListTerminals(_ context.Context) ([]hcclient.Terminal, erro
 func (noopHCBackend) RunTerminal(_ context.Context, _ hcclient.RunParams) (hcclient.Terminal, error) {
 	return hcclient.Terminal{}, nil
 }
-func (noopHCBackend) KillTerminal(_ context.Context, _ string) error { return nil }
+func (noopHCBackend) KillTerminal(_ context.Context, _ string) error   { return nil }
+func (noopHCBackend) RemoveTerminal(_ context.Context, _ string) error { return nil }
+func (noopHCBackend) ServerStatus(_ context.Context) (hcclient.ServerStatusResult, error) {
+	return hcclient.ServerStatusResult{}, nil
+}
 func (noopHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
 	ch := make(chan hcclient.EventNotification)
 	go func() {

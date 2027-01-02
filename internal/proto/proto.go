@@ -41,32 +41,46 @@ type Envelope struct {
 	Data   json.RawMessage `json:"data,omitempty"`
 }
 
+// TerminalStatus mirrors herdr-core's OSC 7501 terminal status record.
+type TerminalStatus struct {
+	State    string `json:"state"` // "idle" | "working" | "done" | "blocked" | "error"
+	Kind     string `json:"kind,omitempty"` // "permission" | "question" | "auth"
+	App      string `json:"app,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Msg      string `json:"msg,omitempty"`
+	Progress *uint8 `json:"progress,omitempty"`
+}
+
 type SessionItem struct {
-	ID                  string               `json:"id"`
-	Kind                string               `json:"kind"` // "tea" | "terminal"
-	HCTerminalID        string               `json:"hcTerminalId,omitempty"`
-	Title               string               `json:"title"`
-	Cwd                 string               `json:"cwd"`
-	Cols                uint16               `json:"cols,omitempty"`
-	Rows                uint16               `json:"rows,omitempty"`
-	Status              string               `json:"status"` // "idle" | "running" | "blocked" | "exited"
-	HasPTY              bool                 `json:"hasPty"`
-	TeaBound            bool                 `json:"teaBound"`
-	SessionID           string               `json:"sessionId,omitempty"`
-	SessionFile         string               `json:"sessionFile,omitempty"`
-	SessionName         string               `json:"sessionName,omitempty"`
-	LeafID              string               `json:"leafId,omitempty"`
+	ID                  string            `json:"id"`
+	Kind                string            `json:"kind"` // "tea" | "terminal"
+	HCTerminalID        string            `json:"hcTerminalId,omitempty"`
+	Title               string            `json:"title"`
+	Cwd                 string            `json:"cwd"`
+	Cols                uint16            `json:"cols,omitempty"`
+	Rows                uint16            `json:"rows,omitempty"`
+	Status              string            `json:"status"` // "idle" | "running" | "blocked" | "exited"
+	HCStatus            *TerminalStatus   `json:"hcStatus,omitempty"`
+	Keep                bool              `json:"keep,omitempty"`
+	HasPTY              bool              `json:"hasPty"`
+	TeaBound            bool              `json:"teaBound"`
+	SessionID           string            `json:"sessionId,omitempty"`
+	SessionFile         string            `json:"sessionFile,omitempty"`
+	SessionName         string            `json:"sessionName,omitempty"`
+	LeafID              string            `json:"leafId,omitempty"`
 	Model               *ModelInfo        `json:"model,omitempty"`
-	ThinkingLevel       string               `json:"thinkingLevel,omitempty"`
-	PendingInteractions []json.RawMessage    `json:"pendingInteractions,omitempty"`
+	ThinkingLevel       string            `json:"thinkingLevel,omitempty"`
+	PendingInteractions []json.RawMessage `json:"pendingInteractions,omitempty"`
 }
 
 type HostInfo struct {
 	HostID          string            `json:"hostId"`
 	Hostname        string            `json:"hostname"`
 	HCConnected     bool              `json:"hcConnected"`
+	HCVersion       string            `json:"hcVersion,omitempty"`
 	TeaCount        int               `json:"teaCount"`
 	TerminalCount   int               `json:"terminalCount"`
+	FinishedCount   int               `json:"finishedCount,omitempty"`
 	ActiveClients   int               `json:"activeClients,omitempty"`
 	Version         string            `json:"version"`
 	Role            string            `json:"role,omitempty"`
@@ -74,6 +88,10 @@ type HostInfo struct {
 	Capabilities    []string          `json:"capabilities,omitempty"`
 	AllowedRoots    []string          `json:"allowedRoots,omitempty"`
 	AvailableAgents []AgentCapability `json:"availableAgents,omitempty"`
+}
+
+type SessionsListParams struct {
+	All bool `json:"all,omitempty"`
 }
 
 type SessionCreateParams struct {
@@ -86,6 +104,7 @@ type SessionCreateParams struct {
 
 type SessionIDParams struct {
 	SessionID string `json:"sessionId"`
+	Remove    bool   `json:"remove,omitempty"`
 }
 
 type SessionHistoryParams struct {

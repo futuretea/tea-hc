@@ -245,3 +245,112 @@ func formatEnvFile(kv map[string]string) string {
 	}
 	return b.String()
 }
+
+func buildCapturedPATHForHome(home, current string) string {
+	var parts []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		parts = append(parts, p)
+	}
+	if home != "" {
+		add(filepath.Join(home, ".local", "bin"))
+	}
+	for _, seg := range filepath.SplitList(current) {
+		add(seg)
+	}
+	for _, extra := range discoverUserToolBins(home) {
+		add(extra)
+	}
+	for _, fallback := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"} {
+		add(fallback)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
+}
+
+func discoverUserToolBins(home string) []string {
+	if strings.TrimSpace(home) == "" {
+		return nil
+	}
+	var out []string
+	if nvmBin := findLatestNVMBin(home); nvmBin != "" {
+		out = append(out, nvmBin)
+	}
+	candidates := []string{
+		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".fnm", "aliases", "default", "bin"),
+		filepath.Join(home, ".local", "share", "mise", "shims"),
+		filepath.Join(home, ".asdf", "shims"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, "go", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+	}
+	for _, dir := range candidates {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+func findLatestNVMBin(home string) string {
+	versionsDir := filepath.Join(home, ".nvm", "versions", "node")
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	var bestDir string
+	var bestVer [3]int
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		bin := filepath.Join(versionsDir, e.Name(), "bin")
+		if info, serr := os.Stat(bin); serr != nil || !info.IsDir() {
+			continue
+		}
+		ver := parseSimpleSemver(e.Name())
+		if bestDir == "" || semverGreater(ver, bestVer) {
+			bestDir = bin
+			bestVer = ver
+		}
+	}
+	return bestDir
+}
+
+func parseSimpleSemver(raw string) [3]int {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		s = s[:idx]
+	}
+	var out [3]int
+	parts := strings.Split(s, ".")
+	for i := 0; i < len(parts) && i < 3; i++ {
+		out[i] = parseLeadingInt(parts[i])
+	}
+	return out
+}
+
+func parseLeadingInt(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			break
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
+}
+
+func semverGreater(a, b [3]int) bool {
+	for i := range 3 {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
+}

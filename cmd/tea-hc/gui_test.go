@@ -77,7 +77,11 @@ func (b *fakeHCBackend) ListTerminals(_ context.Context) ([]hcclient.Terminal, e
 func (b *fakeHCBackend) RunTerminal(_ context.Context, _ hcclient.RunParams) (hcclient.Terminal, error) {
 	return b.term, nil
 }
-func (b *fakeHCBackend) KillTerminal(_ context.Context, _ string) error { return nil }
+func (b *fakeHCBackend) KillTerminal(_ context.Context, _ string) error   { return nil }
+func (b *fakeHCBackend) RemoveTerminal(_ context.Context, _ string) error { return nil }
+func (b *fakeHCBackend) ServerStatus(_ context.Context) (hcclient.ServerStatusResult, error) {
+	return hcclient.ServerStatusResult{Version: "0.1.23"}, nil
+}
 func (b *fakeHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
 	ch := make(chan hcclient.EventNotification)
 	go func() {

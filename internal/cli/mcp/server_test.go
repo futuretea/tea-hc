@@ -23,7 +23,11 @@ func (mcpFakeHC) ListTerminals(_ context.Context) ([]hcclient.Terminal, error) {
 func (mcpFakeHC) RunTerminal(_ context.Context, p hcclient.RunParams) (hcclient.Terminal, error) {
 	return hcclient.Terminal{Address: "t1", Title: "sh", Cwd: p.Cwd}, nil
 }
-func (mcpFakeHC) KillTerminal(_ context.Context, _ string) error { return nil }
+func (mcpFakeHC) KillTerminal(_ context.Context, _ string) error   { return nil }
+func (mcpFakeHC) RemoveTerminal(_ context.Context, _ string) error { return nil }
+func (mcpFakeHC) ServerStatus(_ context.Context) (hcclient.ServerStatusResult, error) {
+	return hcclient.ServerStatusResult{Version: "0.1.23"}, nil
+}
 func (mcpFakeHC) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
 	ch := make(chan hcclient.EventNotification)
 	go func() {

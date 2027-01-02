@@ -44,8 +44,16 @@ function SessionStatusIndicator({ session: s }: { session: SessionItem }) {
       </span>
     );
   }
+  if (s.status === "blocked") {
+    const reason = s.hcStatus?.kind || s.hcStatus?.title || "blocked";
+    return (
+      <span className="blocked-badge" title={s.hcStatus?.msg ? `${reason}: ${s.hcStatus.msg}` : reason}>
+        !
+      </span>
+    );
+  }
   if (s.status === "running") {
-    return <span className="running-pulse" title="Running" />;
+    return <span className="running-pulse" title={s.hcStatus?.msg || "Running"} />;
   }
   return null;
 }
@@ -278,9 +286,10 @@ function SessionListBody({
 }
 
 function filterSessionsByQuery(sessions: SessionItem[], query: string): SessionItem[] {
+  const active = sessions.filter((s) => s.status !== "exited" || s.teaBound);
   const q = query.trim().toLowerCase();
-  if (!q) return sessions;
-  return sessions.filter(
+  if (!q) return active;
+  return active.filter(
     (s) =>
       s.title.toLowerCase().includes(q) ||
       s.cwd.toLowerCase().includes(q) ||

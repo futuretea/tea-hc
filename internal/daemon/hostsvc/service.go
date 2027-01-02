@@ -110,28 +110,11 @@ func ResolveBinaryPath(override string) string {
 	return filepath.Join(home, ".local", "bin", "tea-hc")
 }
 
-// BuildCapturedPATH ensures ~/.local/bin, standard system bins, and the current user's PATH
-// (including nvm/homebrew) are merged without duplicates.
+// BuildCapturedPATH ensures ~/.local/bin, current PATH, auto-discovered user toolchain
+// bins (nvm/fnm/volta/mise/bun/go/cargo), and standard system bins are merged without duplicates.
 func BuildCapturedPATH(current string) string {
 	home, _ := os.UserHomeDir()
-	var parts []string
-	seen := make(map[string]bool)
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" || seen[p] {
-			return
-		}
-		seen[p] = true
-		parts = append(parts, p)
-	}
-	add(filepath.Join(home, ".local", "bin"))
-	for _, seg := range filepath.SplitList(current) {
-		add(seg)
-	}
-	for _, fallback := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"} {
-		add(fallback)
-	}
-	return strings.Join(parts, string(os.PathListSeparator))
+	return buildCapturedPATHForHome(home, current)
 }
 
 // Status returns combined OS service state, daemon.env metadata, and hc presence.

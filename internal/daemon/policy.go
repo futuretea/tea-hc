@@ -242,9 +242,9 @@ func checkAgentCapabilities(p ClientPolicy, method string, params json.RawMessag
 	if method == "session.create" {
 		return checkSessionCreateCapability(p, params)
 	}
-	if method == "session.kill" {
+	if method == "session.kill" || method == "session.rm" {
 		if !p.AllowTerminal && !p.AllowAgent {
-			return &proto.RPCError{Code: "forbidden", Message: "token does not permit session.kill"}
+			return &proto.RPCError{Code: "forbidden", Message: "token does not permit " + method}
 		}
 		return nil
 	}
@@ -290,10 +290,10 @@ func (d *Daemon) checkMethodScope(p ClientPolicy, method string, params json.Raw
 	switch method {
 	case "session.create", "host.exec", "agent.ask":
 		return checkRequiredCwd(p.AllowedRoots, extractField(params, "cwd"))
-	case "session.kill":
+	case "session.kill", "session.rm":
 		sid := extractField(params, "sessionId")
 		if p.Role == RoleAgent && !d.isSessionOwnedBy(sid, p.TokenID) {
-			return &proto.RPCError{Code: "forbidden", Message: "agent token can only kill terminals it created"}
+			return &proto.RPCError{Code: "forbidden", Message: "agent token can only modify terminals it created"}
 		}
 		return d.checkSessionCwdInRoots(p.AllowedRoots, sid)
 	case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.wait", "terminal.attach",

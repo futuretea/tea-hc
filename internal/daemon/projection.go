@@ -217,10 +217,12 @@ func applyTerminalFields(item *proto.SessionItem, term hcclient.Terminal) {
 	item.Cwd = term.Cwd
 	item.Cols = term.Cols
 	item.Rows = term.Rows
-	if term.State == "finished" || term.ExitCode != nil || term.Signal != nil || term.FinishedMs != nil {
+	item.Keep = term.Keep
+	item.HCStatus = toProtoTerminalStatus(term.ParsedStatus())
+	if term.State == "finished" || term.State == "lost" || term.ExitCode != nil || term.Signal != nil || term.FinishedMs != nil {
 		item.Status = "exited"
-	} else if st := term.StatusText(); st != "" {
-		item.Status = st
+	} else {
+		item.Status = normalizeHCStatusState(item.HCStatus)
 	}
 }
 
@@ -351,13 +353,30 @@ func (d *Daemon) applyHCEvent(ev hcclient.EventNotification) {
 	case "missed":
 		d.replaceTerminals(ev.Terminals)
 		d.broadcastSessionsSnapshot()
-	case "removed", "lost":
+	case "removed":
 		d.applyHCTerminalRemoved(ev)
+	case "lost":
+		d.applyHCTerminalLost(ev)
 	case "doc":
 		return
 	default:
 		d.applyHCTerminalUpdate(ev)
 	}
+}
+
+func (d *Daemon) applyHCTerminalLost(ev hcclient.EventNotification) {
+	addr := resolveEventAddress(ev)
+	if addr == "" {
+		return
+	}
+	d.projMu.RLock()
+	cur, ok := d.terminals[addr]
+	d.projMu.RUnlock()
+	if !ok || !cur.Keep {
+		d.applyHCTerminalRemoved(ev)
+		return
+	}
+	d.applyHCTerminalUpdate(ev)
 }
 
 func (d *Daemon) applyHCTerminalRemoved(ev hcclient.EventNotification) {
@@ -400,12 +419,18 @@ func (d *Daemon) applyHCTerminalUpdate(ev hcclient.EventNotification) {
 		d.projMu.Unlock()
 		return
 	}
+	wasBlocked := isHCStatusBlocked(cur.ParsedStatus())
 	changed := cur.ApplyEventDelta(ev.Kind, ev.Data)
+	nowBlocked := isHCStatusBlocked(cur.ParsedStatus())
 	if changed {
 		d.terminals[addr] = cur
 	}
 	d.projMu.Unlock()
 	if changed {
-		d.broadcastUpsert("hc:" + addr)
+		key := "hc:" + addr
+		d.broadcastUpsert(key)
+		if !wasBlocked && nowBlocked {
+			d.notifyHCTerminalBlocked(key, cur.ParsedStatus())
+		}
 	}
 }

@@ -40,7 +40,9 @@ func toolDefinitions() []toolSpec {
 	}
 	return []toolSpec{
 		{Name: "host_info", Description: "Inspect remote host status, role, capabilities, and hc/tea counts.", InputSchema: objSchema(map[string]any{})},
-		{Name: "sessions_list", Description: "List active herdr terminals and tea sessions.", InputSchema: objSchema(map[string]any{})},
+		{Name: "sessions_list", Description: "List active herdr terminals and tea sessions (set all=true to include finished terminals).", InputSchema: objSchema(map[string]any{
+			"all": boolProp("Include finished/exited terminals"),
+		})},
 		{Name: "exec", Description: "Run a one-shot command on the remote host via hc machine.exec.", InputSchema: objSchema(map[string]any{
 			"argv": strArr("Command argv"), "line": strProp("Shell command line"), "cwd": strProp("Working directory"), "timeoutSec": numProp("Timeout in seconds"),
 		})},
@@ -65,8 +67,11 @@ func toolDefinitions() []toolSpec {
 		{Name: "terminal_interrupt", Description: "Interrupt a running terminal process.", InputSchema: objSchema(map[string]any{
 			"sessionId": strProp("Terminal ID"), "timeoutSec": numProp("Timeout seconds"),
 		}, "sessionId")},
-		{Name: "terminal_kill", Description: "Terminate a remote hc terminal.", InputSchema: objSchema(map[string]any{
-			"sessionId": strProp("Terminal ID"),
+		{Name: "terminal_kill", Description: "Terminate a remote hc terminal (set remove=true to also delete the finished record).", InputSchema: objSchema(map[string]any{
+			"sessionId": strProp("Terminal ID"), "remove": boolProp("Also remove finished terminal record"),
+		}, "sessionId")},
+		{Name: "terminal_rm", Description: "Remove a finished remote hc terminal record.", InputSchema: objSchema(map[string]any{
+			"sessionId": strProp("Finished terminal ID"),
 		}, "sessionId")},
 		{Name: "session_history", Description: "Read structured tea session transcript entries.", InputSchema: objSchema(map[string]any{
 			"sessionId": strProp("Session ID"), "limit": intProp("Max entries"), "beforeCursor": strProp("Pagination cursor"),
@@ -102,7 +107,7 @@ func (s *Server) toolHandlers() map[string]toolHandler {
 	t := s.rpcTimeout()
 	return map[string]toolHandler{
 		"host_info":          func(ctx context.Context, _ json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "host.info", nil, t) },
-		"sessions_list":      func(ctx context.Context, _ json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "sessions.list", nil, t) },
+		"sessions_list":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "sessions.list", a, t) },
 		"exec":               s.toolExec,
 		"ask":                s.toolAsk,
 		"terminal_new":       func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.create", a, t) },
@@ -112,6 +117,7 @@ func (s *Server) toolHandlers() map[string]toolHandler {
 		"terminal_keys":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "terminal.keys", a, t) },
 		"terminal_interrupt": func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "terminal.interrupt", a, max(t, 25*time.Second)) },
 		"terminal_kill":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.kill", a, t) },
+		"terminal_rm":        func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.rm", a, t) },
 		"session_history":    func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.history", a, t) },
 		"file_stat":          func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "file.stat", a, t) },
 		"file_read":          s.toolFileRead,

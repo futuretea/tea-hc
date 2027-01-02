@@ -80,7 +80,11 @@ func (f *fakeHCBackend) RunTerminal(_ context.Context, params hcclient.RunParams
 	return t, nil
 }
 
-func (f *fakeHCBackend) KillTerminal(_ context.Context, _ string) error { return nil }
+func (f *fakeHCBackend) KillTerminal(_ context.Context, _ string) error   { return nil }
+func (f *fakeHCBackend) RemoveTerminal(_ context.Context, _ string) error { return nil }
+func (f *fakeHCBackend) ServerStatus(_ context.Context) (hcclient.ServerStatusResult, error) {
+	return hcclient.ServerStatusResult{Version: "0.1.23"}, nil
+}
 
 func (f *fakeHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
 	f.mu.Lock()

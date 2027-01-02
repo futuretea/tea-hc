@@ -1,6 +1,9 @@
 package hcclient
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // ReadTerminal reads clean screen or scrollback text via hc terminal.read.
 func (c *Client) ReadTerminal(ctx context.Context, params ReadParams) (ReadResult, error) {
@@ -52,6 +55,39 @@ func (c *Client) Exec(ctx context.Context, params ExecParams) (ExecResult, error
 	var res ExecResult
 	if err := c.callUnary(ctx, "machine.exec", params, &res); err != nil {
 		return ExecResult{}, err
+	}
+	return res, nil
+}
+
+// RemoveTerminal deletes a finished terminal record via hc terminal.rm.
+func (c *Client) RemoveTerminal(ctx context.Context, address string) error {
+	return c.callUnary(ctx, "terminal.rm", map[string]any{"terminal": address}, nil)
+}
+
+// GetTerminal fetches one live or finished terminal's facts via hc terminal.get.
+func (c *Client) GetTerminal(ctx context.Context, address string) (Terminal, error) {
+	var raw json.RawMessage
+	if err := c.callUnary(ctx, "terminal.get", map[string]any{"terminal": address}, &raw); err != nil {
+		return Terminal{}, err
+	}
+	var wrapped struct {
+		Terminal Terminal `json:"terminal"`
+	}
+	if json.Unmarshal(raw, &wrapped) == nil && wrapped.Terminal.Address != "" {
+		return wrapped.Terminal, nil
+	}
+	var flat Terminal
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return Terminal{}, err
+	}
+	return flat, nil
+}
+
+// ServerStatus queries herdr-core's version, holder, and live/finished counts via server.status.
+func (c *Client) ServerStatus(ctx context.Context) (ServerStatusResult, error) {
+	var res ServerStatusResult
+	if err := c.callUnary(ctx, "server.status", nil, &res); err != nil {
+		return ServerStatusResult{}, err
 	}
 	return res, nil
 }

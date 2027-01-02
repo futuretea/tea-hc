@@ -83,13 +83,16 @@ tea-hc --host <alias> cp ./patch.diff :/path/to/repo/patch.diff --overwrite --js
 tea-hc --host <alias> cp :/path/to/repo/build.log ./build.log --json
 ```
 
-### D. Persistent Terminals (`new` / `send` / `wait` / `read` / `kill`)
+### D. Persistent Terminals (`new` / `send` / `wait` / `read` / `kill` / `rm`)
 ```sh
 TID=$(tea-hc --host <alias> new --cwd /path/to/repo --name build -- go test ./...)
+tea-hc --host <alias> ls --json            # active sessions only (pass --all for finished)
 tea-hc --host <alias> wait "$TID" --timeout 180s --json
 tea-hc --host <alias> read "$TID" --lines 80
-tea-hc --host <alias> kill "$TID" --yes
+tea-hc --host <alias> kill "$TID" --yes --rm   # terminate and remove finished record
+tea-hc --host <alias> rm hc:t1 --yes           # remove an already-finished terminal record
 ```
+- `ls --json` includes OSC 7501 `hcStatus` (`state`, `kind`: `permission`/`question`/`auth`, `app`, `title`, `msg`, `progress`) when reported by terminal programs.
 - Plain shells (`zsh`/`bash`): `wait --output` watches new stream output after subscribing; for quick commands prefer `exec` or follow `send` directly with `read <id>`.
 - Existing terminals: always `read <id> --lines 40` before sending input; use `keys <id> -- ctrl+c` or `interrupt <id>` to stop a stuck process.
 

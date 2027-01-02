@@ -17,6 +17,14 @@ const (
 	defaultInterruptTimeout = 10.0
 )
 
+func normalizeSessionID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if id == "" || strings.HasPrefix(id, "hc:") || strings.HasPrefix(id, "tea:") {
+		return id
+	}
+	return "hc:" + id
+}
+
 func cmdRead(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if hasHelpFlag(args) {
 		fmt.Fprint(stdio.Stdout, subcommandHelp["read"])
@@ -263,5 +271,58 @@ func emitHistoryResult(g globalOpts, raw json.RawMessage, stdio IO) int {
 	for _, e := range page.Entries {
 		fmt.Fprintf(stdio.Stdout, "[%s] %s\n", e.Role, strings.TrimSpace(e.Text))
 	}
+	return ExitOK
+}
+
+func cmdRemove(ctx context.Context, g globalOpts, args []string, stdio IO) int {
+	if hasHelpFlag(args) {
+		fmt.Fprint(stdio.Stdout, subcommandHelp["rm"])
+		return ExitOK
+	}
+	fs := newSubFlagSet("rm", &g, stdio.Stderr)
+	yes := fs.Bool("yes", false, "confirm removing finished terminal record")
+	pos, err := parseFlexFlags(fs, args)
+	if err != nil {
+		return ExitUsage
+	}
+	if len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
+		fmt.Fprintln(stdio.Stderr, "tea-hc rm: single finished terminal ID required (e.g. tea-hc rm hc:t1 --yes)")
+		return ExitUsage
+	}
+	id := normalizeSessionID(pos[0])
+	if !*yes {
+		fmt.Fprintf(stdio.Stderr, "tea-hc rm: refusing to remove %q without --yes\n", id)
+		return ExitUsage
+	}
+	tc, code := connectTarget(ctx, stdio, g)
+	if code != ExitOK {
+		return code
+	}
+	defer tc.client.Close()
+
+	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
+	defer cancel()
+	if _, err := tc.client.Request(rctx, "session.rm", proto.SessionIDParams{SessionID: id}); err != nil {
+		return reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	if g.JSON {
+		return writeJSON(stdio.Stdout, map[string]any{"ok": true, "sessionId": id})
+	}
+	fmt.Fprintln(stdio.Stdout, id)
+	return ExitOK
+}
+
+func emitKillResult(g globalOpts, id string, rmAfter bool, raw json.RawMessage, stdio IO) int {
+	var killRes struct {
+		Removed bool `json:"removed"`
+	}
+	_ = json.Unmarshal(raw, &killRes)
+	if g.JSON {
+		return writeJSON(stdio.Stdout, map[string]any{"ok": true, "sessionId": id, "removed": killRes.Removed})
+	}
+	if rmAfter && !killRes.Removed {
+		fmt.Fprintf(stdio.Stderr, "tea-hc kill: terminated %s, but finished record was not removed yet (run 'tea-hc rm %s --yes')\n", id, id)
+	}
+	fmt.Fprintln(stdio.Stdout, id)
 	return ExitOK
 }

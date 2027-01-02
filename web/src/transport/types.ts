@@ -69,6 +69,15 @@ export type InteractionRequest =
       options?: PlanApproachOption[];
     };
 
+export interface TerminalStatus {
+  state: string;
+  kind?: string;
+  app?: string;
+  title?: string;
+  msg?: string;
+  progress?: number;
+}
+
 export interface SessionItem {
   id: string;
   kind: "tea" | "terminal";
@@ -78,6 +87,8 @@ export interface SessionItem {
   cols?: number;
   rows?: number;
   status: "idle" | "running" | "blocked" | "exited";
+  hcStatus?: TerminalStatus;
+  keep?: boolean;
   hasPty: boolean;
   teaBound: boolean;
   sessionId?: string;

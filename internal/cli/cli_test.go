@@ -49,7 +49,11 @@ func (f *cliTestHC) RunTerminal(_ context.Context, p hcclient.RunParams) (hcclie
 	return t, nil
 }
 
-func (f *cliTestHC) KillTerminal(_ context.Context, _ string) error { return nil }
+func (f *cliTestHC) KillTerminal(_ context.Context, _ string) error   { return nil }
+func (f *cliTestHC) RemoveTerminal(_ context.Context, _ string) error { return nil }
+func (f *cliTestHC) ServerStatus(_ context.Context) (hcclient.ServerStatusResult, error) {
+	return hcclient.ServerStatusResult{Version: "0.1.23"}, nil
+}
 
 func (f *cliTestHC) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
 	f.mu.Lock()

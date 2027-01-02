@@ -68,7 +68,19 @@ func probeLocalHC(ctx context.Context, sockPath string) doctorCheck {
 	hctx, cancel := context.WithTimeout(ctx, doctorHCTimeout)
 	defer cancel()
 	start := time.Now()
-	terms, err := hcclient.New(sockPath).ListTerminals(hctx)
+	client := hcclient.New(sockPath)
+	if st, err := client.ServerStatus(hctx); err == nil && st.Version != "" {
+		detail := fmt.Sprintf("connected (%s, hc=%s live=%d finished=%d holders=%d)", sockPath, st.Version, st.Live, st.Finished, len(st.Holders))
+		if st.KeepsRunningAfterLogout != nil && !*st.KeepsRunningAfterLogout {
+			hint := "herdr-core may stop after logout; enable user linger if running headless"
+			if st.LogoutLingerUser != nil && strings.TrimSpace(*st.LogoutLingerUser) != "" {
+				hint = fmt.Sprintf("run: sudo loginctl enable-linger %s", strings.TrimSpace(*st.LogoutLingerUser))
+			}
+			return doctorCheck{Name: "herdr_socket", Status: "warn", Detail: detail, Hint: hint, RTTMs: time.Since(start).Milliseconds()}
+		}
+		return doctorCheck{Name: "herdr_socket", Status: "pass", Detail: detail, RTTMs: time.Since(start).Milliseconds()}
+	}
+	terms, err := client.ListTerminals(hctx)
 	if err != nil {
 		hint := "Start herdr-core (e.g. run 'hc ls') or pass --hc-sock."
 		if _, lerr := exec.LookPath("hc"); lerr != nil {
@@ -152,6 +164,10 @@ func probeE2EHostInfo(ctx context.Context, g globalOpts, prof hostclient.HostPro
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return []doctorCheck{{Name: "e2e_connect", Status: "fail", Detail: "invalid host.info JSON"}}, ExitError
 	}
+	return buildRemoteHostInfoChecks(info, st), ExitOK
+}
+
+func buildRemoteHostInfoChecks(info proto.HostInfo, st hostclient.Status) []doctorCheck {
 	checks := []doctorCheck{{
 		Name:   "e2e_connect",
 		Status: "pass",
@@ -173,7 +189,11 @@ func probeE2EHostInfo(ctx context.Context, g globalOpts, prof hostclient.HostPro
 		})
 	}
 	if info.HCConnected {
-		checks = append(checks, doctorCheck{Name: "remote_hc", Status: "pass", Detail: "herdr-core connected on remote host"})
+		hcDetail := "herdr-core connected on remote host"
+		if info.HCVersion != "" {
+			hcDetail = fmt.Sprintf("herdr-core %s connected (live=%d finished=%d)", info.HCVersion, info.TerminalCount, info.FinishedCount)
+		}
+		checks = append(checks, doctorCheck{Name: "remote_hc", Status: "pass", Detail: hcDetail})
 	} else {
 		checks = append(checks, doctorCheck{
 			Name:   "remote_hc",
@@ -182,7 +202,7 @@ func probeE2EHostInfo(ctx context.Context, g globalOpts, prof hostclient.HostPro
 			Hint:   "Start herdr-core (run 'hc ls') on the target machine.",
 		})
 	}
-	return checks, ExitOK
+	return checks
 }
 
 func classifyConnectDoctorErr(err error, secrets []string) doctorCheck {

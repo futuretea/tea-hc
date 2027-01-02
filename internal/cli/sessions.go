@@ -10,20 +10,13 @@ import (
 	"github.com/futuretea/tea-hc/internal/proto"
 )
 
-func normalizeSessionID(raw string) string {
-	id := strings.TrimSpace(raw)
-	if id == "" || strings.HasPrefix(id, "hc:") || strings.HasPrefix(id, "tea:") {
-		return id
-	}
-	return "hc:" + id
-}
-
 func cmdList(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if hasHelpFlag(args) {
 		fmt.Fprint(stdio.Stdout, subcommandHelp["ls"])
 		return ExitOK
 	}
 	fs := newSubFlagSet("ls", &g, stdio.Stderr)
+	all := fs.Bool("all", false, "include finished/exited terminals")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil || len(pos) > 0 {
 		if err == nil {
@@ -39,7 +32,11 @@ func cmdList(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 
 	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
 	defer cancel()
-	raw, err := tc.client.Request(rctx, "sessions.list", nil)
+	var params any
+	if *all {
+		params = proto.SessionsListParams{All: true}
+	}
+	raw, err := tc.client.Request(rctx, "sessions.list", params)
 	if err != nil {
 		return reportRPCError(stdio.Stderr, err, tc.secrets)
 	}
@@ -64,12 +61,14 @@ func emitSessionList(g globalOpts, raw json.RawMessage, stdio IO) int {
 	tw := tabwriter.NewWriter(stdio.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tKIND\tSTATUS\tTEA\tPENDING\tTITLE")
 	for _, s := range res.Sessions {
-		teaCol := "no"
+		teaCol, st := "no", s.Status
 		if s.TeaBound {
 			teaCol = "yes"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
-			s.ID, s.Kind, s.Status, teaCol, len(s.PendingInteractions), s.Title)
+		if s.HCStatus != nil && s.HCStatus.Kind != "" && st == "blocked" {
+			st = fmt.Sprintf("blocked(%s)", s.HCStatus.Kind)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n", s.ID, s.Kind, st, teaCol, len(s.PendingInteractions), s.Title)
 	}
 	_ = tw.Flush()
 	return ExitOK
@@ -154,6 +153,7 @@ func cmdKill(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	}
 	fs := newSubFlagSet("kill", &g, stdio.Stderr)
 	yes := fs.Bool("yes", false, "confirm terminating remote terminal")
+	rmAfter := fs.Bool("rm", false, "also remove finished terminal record after killing")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil {
 		return ExitUsage
@@ -175,14 +175,11 @@ func cmdKill(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 
 	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
 	defer cancel()
-	if _, err := tc.client.Request(rctx, "session.kill", proto.SessionIDParams{SessionID: id}); err != nil {
+	raw, err := tc.client.Request(rctx, "session.kill", proto.SessionIDParams{SessionID: id, Remove: *rmAfter})
+	if err != nil {
 		return reportRPCError(stdio.Stderr, err, tc.secrets)
 	}
-	if g.JSON {
-		return writeJSON(stdio.Stdout, map[string]any{"ok": true, "sessionId": id})
-	}
-	fmt.Fprintln(stdio.Stdout, id)
-	return ExitOK
+	return emitKillResult(g, id, *rmAfter, raw, stdio)
 }
 
 func cmdAbort(ctx context.Context, g globalOpts, args []string, stdio IO) int {

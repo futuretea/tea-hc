@@ -8,6 +8,28 @@ import (
 
 var ErrUnavailable = errors.New("hcclient: herdr-core unavailable")
 
+// HCStatus mirrors herdr-core's OSC 7501 Status object.
+type HCStatus struct {
+	State    string `json:"state"`
+	Kind     string `json:"kind,omitempty"`
+	App      string `json:"app,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Msg      string `json:"msg,omitempty"`
+	Progress *uint8 `json:"progress,omitempty"`
+}
+
+// ServerStatusResult mirrors herdr-core's server.status response.
+type ServerStatusResult struct {
+	Version                 string  `json:"version"`
+	PID                     int     `json:"pid"`
+	UptimeMs                uint64  `json:"uptime_ms"`
+	Live                    int     `json:"live"`
+	Finished                int     `json:"finished"`
+	Holders                 []any   `json:"holders,omitempty"`
+	KeepsRunningAfterLogout *bool   `json:"keeps_running_after_logout,omitempty"`
+	LogoutLingerUser        *string `json:"logout_linger_user,omitempty"`
+}
+
 // Terminal mirrors hc 0.1.23 Terminal OpenRPC schema fields used by tea-hc.
 type Terminal struct {
 	Address    string            `json:"address"`
@@ -19,6 +41,8 @@ type Terminal struct {
 	PID        *int              `json:"pid,omitempty"`
 	Status     json.RawMessage   `json:"status,omitempty"`
 	State      string            `json:"state,omitempty"`
+	Keep       bool              `json:"keep,omitempty"`
+	Turn       uint64            `json:"turn,omitempty"`
 	ExitCode   *int              `json:"exit_code,omitempty"`
 	Signal     *int              `json:"signal,omitempty"`
 	CreatedMs  uint64            `json:"created_ms,omitempty"`
@@ -26,34 +50,40 @@ type Terminal struct {
 	Labels     map[string]string `json:"labels,omitempty"`
 }
 
-// StatusText extracts a displayable status string from hc's Status object or string field.
-func (t Terminal) StatusText() string {
+func (s HCStatus) hasContent() bool {
+	return s.State != "" || s.Kind != "" || s.Title != "" || s.Msg != ""
+}
+
+// ParsedStatus decodes herdr-core's structured OSC 7501 Status record (or string fallback).
+func (t Terminal) ParsedStatus() *HCStatus {
 	raw := bytes.TrimSpace(t.Status)
-	if len(raw) == 0 || string(raw) == "null" {
-		return ""
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
 	}
 	if raw[0] == '"' {
 		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			return s
+		if json.Unmarshal(raw, &s) == nil && s != "" {
+			return &HCStatus{State: s}
 		}
+		return nil
+	}
+	var st HCStatus
+	if json.Unmarshal(raw, &st) == nil && st.hasContent() {
+		return &st
+	}
+	return nil
+}
+
+// StatusText extracts a displayable status string from hc's Status object or string field.
+func (t Terminal) StatusText() string {
+	st := t.ParsedStatus()
+	if st == nil {
 		return ""
 	}
-	var obj struct {
-		State string `json:"state"`
-		Kind  string `json:"kind"`
-		Text  string `json:"text"`
+	if st.State != "" {
+		return st.State
 	}
-	if json.Unmarshal(raw, &obj) == nil {
-		if obj.State != "" {
-			return obj.State
-		}
-		if obj.Kind != "" {
-			return obj.Kind
-		}
-		return obj.Text
-	}
-	return ""
+	return st.Kind
 }
 
 // RunParams configures hc terminal.run.
@@ -189,9 +219,38 @@ func (t *Terminal) ApplyEventDelta(kind string, data json.RawMessage) bool {
 		return t.applyStatusDelta(data)
 	case "labels":
 		return t.applyLabelsDelta(data)
+	case "keep":
+		return t.applyKeepDelta(data)
+	case "turn":
+		return t.applyTurnDelta(data)
+	case "lost":
+		t.State = "lost"
+		return true
 	default:
 		return false
 	}
+}
+
+func (t *Terminal) applyKeepDelta(data json.RawMessage) bool {
+	var p struct {
+		Keep bool `json:"keep"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return false
+	}
+	t.Keep = p.Keep
+	return true
+}
+
+func (t *Terminal) applyTurnDelta(data json.RawMessage) bool {
+	var p struct {
+		Turn uint64 `json:"turn"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return false
+	}
+	t.Turn = p.Turn
+	return true
 }
 
 func (t *Terminal) applyFinishedDelta(data json.RawMessage) bool {

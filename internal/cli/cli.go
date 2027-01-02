@@ -125,6 +125,7 @@ func commandTable() map[string]cmdHandler {
 		"ask":       cmdAsk,
 		"new":       cmdNew,
 		"kill":      cmdKill,
+		"rm":        cmdRemove,
 		"exec":      cmdExec,
 		"read":      cmdRead,
 		"send":      cmdSend,

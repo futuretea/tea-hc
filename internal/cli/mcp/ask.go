@@ -120,7 +120,7 @@ func (s *Server) toolTeaAsk(ctx context.Context, p mcpAskArgs) (string, bool) {
 	defer func() {
 		if created && !keepAlive {
 			kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = s.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid})
+			_, _ = s.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid, Remove: true})
 			cancel()
 		}
 	}()
@@ -154,7 +154,7 @@ func (s *Server) createAndWaitTeaSession(ctx context.Context, cwd, name string) 
 		return sid, ""
 	} else {
 		kctx, kcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = s.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid})
+		_, _ = s.client.Request(kctx, "session.kill", proto.SessionIDParams{SessionID: sid, Remove: true})
 		kcancel()
 		return "", errMsg
 	}
@@ -165,7 +165,7 @@ func (s *Server) pollTeaBound(ctx context.Context, sid string, budget time.Durat
 	for time.Now().Before(deadline) {
 		rem := time.Until(deadline)
 		lctx, lcancel := context.WithTimeout(ctx, min(rem, s.rpcTimeout()))
-		listRaw, lerr := s.client.Request(lctx, "sessions.list", nil)
+		listRaw, lerr := s.client.Request(lctx, "sessions.list", proto.SessionsListParams{All: true})
 		lcancel()
 		if lerr == nil {
 			bound, exited := inspectMCPSessionBind(listRaw, sid)

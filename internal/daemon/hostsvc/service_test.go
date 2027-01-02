@@ -122,3 +122,27 @@ func TestBuildCapturedPATHDeduplicates(t *testing.T) {
 		t.Fatalf("unexpected captured PATH: %q", p)
 	}
 }
+
+func TestBuildCapturedPATHDiscoversUserToolchains(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	nvm20 := filepath.Join(fakeHome, ".nvm", "versions", "node", "v20.11.0", "bin")
+	nvm24 := filepath.Join(fakeHome, ".nvm", "versions", "node", "v24.16.0", "bin")
+	volta := filepath.Join(fakeHome, ".volta", "bin")
+	mise := filepath.Join(fakeHome, ".local", "share", "mise", "shims")
+	for _, d := range []string{nvm20, nvm24, volta, mise} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	got := hostsvc.BuildCapturedPATH("/usr/bin:/bin")
+	if !strings.Contains(got, nvm24) {
+		t.Fatalf("expected latest nvm v24.16.0 bin in PATH, got %q", got)
+	}
+	if strings.Contains(got, nvm20) {
+		t.Fatalf("expected older nvm v20.11.0 bin to be skipped when v24.16.0 exists, got %q", got)
+	}
+	if !strings.Contains(got, volta) || !strings.Contains(got, mise) {
+		t.Fatalf("expected volta and mise shims in PATH, got %q", got)
+	}
+}

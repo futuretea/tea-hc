@@ -74,11 +74,12 @@ tea-hc --host dev-mac exec --cwd /srv/app -- git status -s
 tea-hc --host dev-mac ask --agent auto --cwd /srv/app --json "Summarize failing tests and propose a minimal fix"
 tea-hc --host dev-mac ask --agent codex --cwd /srv/app --json "Review internal/auth"
 tea-hc --host dev-mac cp ./patch.diff :/srv/app/patch.diff --overwrite --json
-tea-hc --host dev-mac ls --json
+tea-hc --host dev-mac ls --json            # active sessions only (--all includes finished)
 tea-hc --host dev-mac new --cwd /srv/app --name tests -- go test ./...
 tea-hc --host dev-mac wait hc:t1 --timeout 180s --json
 tea-hc --host dev-mac read hc:tests --lines 50
-tea-hc --host dev-mac kill hc:t1 --yes
+tea-hc --host dev-mac kill hc:t1 --yes --rm
+tea-hc --host dev-mac rm hc:t1 --yes
 tea-hc --skill
 ```
 
