@@ -135,5 +135,6 @@ tea-hc --host <alias> respond hc:t2 <requestId> --cancel --json
 - **Safety rules**:
   - **MUST NOT** leak `TEA_HC_PAIR_URI`, `connectCode`, or remote secret files (`.env`, SSH keys, tokens).
   - **MUST NOT** pass `--allow-approve` on `respond` autonomously—always stop on exit `4` and ask the user first.
+  - Agy Herdr tasks may be launched without Agy's tool confirmations only by a separate, default-off host-owner repo policy described in the README. Never change that policy autonomously, pass arbitrary agent flags to bypass a pending approval, or treat Git worktrees as OS sandboxes. Existing tea-hc approval and role checks are unchanged.
   - **MUST NOT** run destructive remote actions (`kill --yes` on user terminals, `rm -rf`, `git push --force`) without explicit confirmation.
 - **Exit codes**: `0` ok (non-JSON `exec` returns remote exit code) · `1` runtime/transport/permission error · `2` usage or host-alias conflict · `3` auth failed/expired · `4` timeout or `pending_interaction`.

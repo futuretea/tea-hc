@@ -41,7 +41,7 @@ func TestEnvConfigPermissionsPreservationAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read daemon.env: %v", err)
 	}
-	if err := os.WriteFile(envPath, append(existingRaw, []byte("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS=/srv/repos/alpha:/srv/repos/beta\n")...), 0o600); err != nil {
+	if err := os.WriteFile(envPath, append(existingRaw, []byte("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS=/srv/repos/alpha:/srv/repos/beta\nTEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS=/srv/repos/alpha\n")...), 0o600); err != nil {
 		t.Fatalf("append owner repo config: %v", err)
 	}
 	meta2, err := hostsvc.SaveEnvConfig(envPath, hostsvc.EnvUpdate{
@@ -60,6 +60,10 @@ func TestEnvConfigPermissionsPreservationAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(string(afterRaw), "TEA_HC_AGY_TRUSTED_WORKTREE_REPOS=/srv/repos/alpha:/srv/repos/beta\n") {
 		t.Fatalf("expected TEA_HC_AGY_TRUSTED_WORKTREE_REPOS preserved in daemon.env, got:\n%s", afterRaw)
+	}
+
+	if !strings.Contains(string(afterRaw), "TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS=/srv/repos/alpha\n") {
+		t.Fatal("owner auto-approve repo setting was not preserved")
 	}
 
 	// Explicit ClearRelayToken clears the stored secret.

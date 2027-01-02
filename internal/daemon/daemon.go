@@ -68,26 +68,27 @@ func (r realHCBackend) Exec(ctx context.Context, p hcclient.ExecParams) (hcclien
 
 // Options configures the host daemon.
 type Options struct {
-	StatePath        string
-	BridgeSockPath   string
-	HCSocketPath     string
-	HCBackend        HCBackend
-	LocalListenAddr  string // default "127.0.0.1:0"
-	LANListenAddr    string // optional e.g. "0.0.0.0:9443"
-	LANAdvertiseURL  string // optional e.g. "ws://192.168.1.10:9443"
-	RelayURL         string // optional e.g. "wss://relay.example.com"
-	RelayAuthToken   string // optional Bearer token for tea-relay
-	TeaBinary               string   // default "tea"
-	DisableExec             bool     // disables host.exec (hc machine.exec) RPC
-	AgyTrustedWorktreeRepos []string // owner-enrolled Git repos eligible for session-only Herdr Agy worktree trust
-	HandshakeTimeout time.Duration
-	MaxDirectConns   int
-	NotifySink       notify.Sink
-	AuditLogger      audit.Logger
-	AuditLogPath     string
-	AgentRegistry    *agents.Registry
-	Version          string
-	Logger           *slog.Logger
+	StatePath                   string
+	BridgeSockPath              string
+	HCSocketPath                string
+	HCBackend                   HCBackend
+	LocalListenAddr             string   // default "127.0.0.1:0"
+	LANListenAddr               string   // optional e.g. "0.0.0.0:9443"
+	LANAdvertiseURL             string   // optional e.g. "ws://192.168.1.10:9443"
+	RelayURL                    string   // optional e.g. "wss://relay.example.com"
+	RelayAuthToken              string   // optional Bearer token for tea-relay
+	TeaBinary                   string   // default "tea"
+	DisableExec                 bool     // disables host.exec (hc machine.exec) RPC
+	AgyTrustedWorktreeRepos     []string // owner-enrolled Git repos eligible for session-only Herdr Agy worktree trust
+	AgyAutoApproveWorktreeRepos []string // separate owner opt-in; only verified linked worktrees also enrolled for trust
+	HandshakeTimeout            time.Duration
+	MaxDirectConns              int
+	NotifySink                  notify.Sink
+	AuditLogger                 audit.Logger
+	AuditLogPath                string
+	AgentRegistry               *agents.Registry
+	Version                     string
+	Logger                      *slog.Logger
 }
 
 type relayRoom struct {
@@ -161,6 +162,7 @@ func normalizeOptions(opts Options) Options {
 	opts.TeaBinary = defaultStr(opts.TeaBinary, "tea")
 	opts.Version = defaultStr(opts.Version, daemonVersion)
 	opts.AgyTrustedWorktreeRepos = append([]string(nil), opts.AgyTrustedWorktreeRepos...)
+	opts.AgyAutoApproveWorktreeRepos = append([]string(nil), opts.AgyAutoApproveWorktreeRepos...)
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = defaultHandshakeTimeout
 	}

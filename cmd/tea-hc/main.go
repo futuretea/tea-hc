@@ -94,8 +94,9 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 	webhookURL := fs.String("notify-webhook", os.Getenv("TEA_HC_NOTIFY_WEBHOOK"), "optional webhook URL for interaction/turn alerts")
 	teaBin := fs.String("tea-bin", "tea", "tea CLI binary name or path")
 	disableExec := fs.Bool("disable-exec", false, "disable remote host.exec (hc machine.exec) RPC")
-	var agyTrustedReposFlag stringListFlag
+	var agyTrustedReposFlag, agyAutoApproveReposFlag stringListFlag
 	fs.Var(&agyTrustedReposFlag, "agy-trusted-worktree-repo", "owner-approved non-bare Git repository root whose registered worktrees may receive session-only Herdr Agy trust (repeatable; defaults to TEA_HC_AGY_TRUSTED_WORKTREE_REPOS)")
+	fs.Var(&agyAutoApproveReposFlag, "agy-auto-approve-worktree-repo", "owner-approved Git repository whose verified linked Agy Herdr worktrees may auto-approve ALL Agy tool requests (repeatable; defaults to TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS)")
 	preventSleep := fs.Bool("prevent-sleep", envBool("TEA_HC_PREVENT_SLEEP"), "prevent macOS idle sleep while daemon runs (caffeinate -i)")
 	noDesktopNotify := fs.Bool("no-desktop-notify", envBool("TEA_HC_NO_DESKTOP_NOTIFY"), "disable native macOS approval notifications")
 	auditLogPath := fs.String("audit-log", audit.DefaultLogPath(), "0600 JSONL audit log path (empty disables audit logging)")
@@ -104,6 +105,10 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 	}
 
 	agyTrustedRepos, err := resolveAgyTrustedWorktreeRepos(agyTrustedReposFlag, os.Getenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS"))
+	if err != nil {
+		return daemon.Options{}, false, err
+	}
+	agyAutoApproveRepos, err := resolveOwnerRepoList(agyAutoApproveReposFlag, os.Getenv("TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS"), "--agy-auto-approve-worktree-repo", "TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS")
 	if err != nil {
 		return daemon.Options{}, false, err
 	}
@@ -116,22 +121,23 @@ func parseDaemonOptions(args []string, logger *slog.Logger) (daemon.Options, boo
 		return daemon.Options{}, false, err
 	}
 	return daemon.Options{
-		StatePath:               *statePath,
-		BridgeSockPath:          *bridgeSock,
-		HCSocketPath:            *hcSock,
-		LocalListenAddr:         *localAddr,
-		LANListenAddr:           *lanAddr,
-		LANAdvertiseURL:         *lanURL,
-		RelayURL:                *relayURL,
-		RelayAuthToken:          *relayToken,
-		TeaBinary:               *teaBin,
-		DisableExec:             *disableExec,
-		AgyTrustedWorktreeRepos: agyTrustedRepos,
-		NotifySink:              sink,
-		AuditLogger:             auditLogger,
-		AuditLogPath:            cleanAuditPath,
-		Version:                 appVersion,
-		Logger:                  logger,
+		StatePath:                   *statePath,
+		BridgeSockPath:              *bridgeSock,
+		HCSocketPath:                *hcSock,
+		LocalListenAddr:             *localAddr,
+		LANListenAddr:               *lanAddr,
+		LANAdvertiseURL:             *lanURL,
+		RelayURL:                    *relayURL,
+		RelayAuthToken:              *relayToken,
+		TeaBinary:                   *teaBin,
+		DisableExec:                 *disableExec,
+		AgyTrustedWorktreeRepos:     agyTrustedRepos,
+		AgyAutoApproveWorktreeRepos: agyAutoApproveRepos,
+		NotifySink:                  sink,
+		AuditLogger:                 auditLogger,
+		AuditLogPath:                cleanAuditPath,
+		Version:                     appVersion,
+		Logger:                      logger,
 	}, *preventSleep, nil
 }
 
@@ -151,16 +157,20 @@ func (f *stringListFlag) Set(val string) error {
 }
 
 func resolveAgyTrustedWorktreeRepos(flagVals stringListFlag, envRaw string) ([]string, error) {
+	return resolveOwnerRepoList(flagVals, envRaw, "--agy-trusted-worktree-repo", "TEA_HC_AGY_TRUSTED_WORKTREE_REPOS")
+}
+
+func resolveOwnerRepoList(flagVals stringListFlag, envRaw, flagName, envName string) ([]string, error) {
 	if flagVals.set {
-		return validateTrustedRepoList("--agy-trusted-worktree-repo", flagVals.values, false)
+		return validateTrustedRepoList(flagName, flagVals.values, false)
 	}
 	if strings.ContainsAny(envRaw, "\x00\r\n") {
-		return nil, errors.New("invalid TEA_HC_AGY_TRUSTED_WORKTREE_REPOS: control characters not allowed")
+		return nil, fmt.Errorf("invalid %s: control characters not allowed", envName)
 	}
 	if strings.TrimSpace(envRaw) == "" {
 		return nil, nil
 	}
-	return validateTrustedRepoList("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", filepath.SplitList(envRaw), true)
+	return validateTrustedRepoList(envName, filepath.SplitList(envRaw), true)
 }
 
 func validateTrustedRepoList(source string, rawList []string, skipEmpty bool) ([]string, error) {

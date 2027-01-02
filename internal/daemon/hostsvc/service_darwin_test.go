@@ -32,6 +32,9 @@ func TestRenderLaunchdPlistEscapingAndLint(t *testing.T) {
 	if !strings.Contains(plist, "TEA_HC_AGY_TRUSTED_WORKTREE_REPOS") {
 		t.Fatalf("expected launchd env allowlist to include TEA_HC_AGY_TRUSTED_WORKTREE_REPOS:\n%s", plist)
 	}
+	if !strings.Contains(plist, "TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS") {
+		t.Fatal("launchd owner auto-approval repo setting missing")
+	}
 	plistPath := filepath.Join(dir, "test.plist")
 	if err := os.WriteFile(plistPath, []byte(plist), 0o600); err != nil {
 		t.Fatalf("write plist: %v", err)

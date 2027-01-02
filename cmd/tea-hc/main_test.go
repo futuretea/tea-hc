@@ -236,3 +236,28 @@ func TestRunAuditCLIAndDaemonSubcommands(t *testing.T) {
 		t.Fatalf("pair --unknown-flag: expected ExitUsage (2), got %d", code)
 	}
 }
+
+func TestParseAgyAutoApproveOwnerRepoOptions(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t.Setenv("TEA_HC_AGY_TRUSTED_WORKTREE_REPOS", "/srv/repos/alpha")
+	t.Setenv("TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS", "")
+	opts, _, err := parseDaemonOptions(nil, logger)
+	if err != nil || len(opts.AgyAutoApproveWorktreeRepos) != 0 {
+		t.Fatalf("default must be off: %v", err)
+	}
+	t.Setenv("TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS", "/srv/repos/alpha:/srv/repos/alpha")
+	opts, _, err = parseDaemonOptions(nil, logger)
+	if err != nil || len(opts.AgyAutoApproveWorktreeRepos) != 1 || opts.AgyAutoApproveWorktreeRepos[0] != "/srv/repos/alpha" {
+		t.Fatalf("unexpected owner repo configuration: %v", err)
+	}
+	opts, _, err = parseDaemonOptions([]string{"--agy-auto-approve-worktree-repo", "/srv/repos/beta"}, logger)
+	if err != nil || len(opts.AgyAutoApproveWorktreeRepos) != 1 || opts.AgyAutoApproveWorktreeRepos[0] != "/srv/repos/beta" {
+		t.Fatalf("explicit owner flag must override env: %v", err)
+	}
+	for _, value := range []string{"relative/path", "/srv/repos/alpha\nOTHER=1"} {
+		t.Setenv("TEA_HC_AGY_AUTO_APPROVE_WORKTREE_REPOS", value)
+		if _, _, err := parseDaemonOptions(nil, logger); err == nil {
+			t.Fatal("expected invalid owner repo path to be rejected")
+		}
+	}
+}

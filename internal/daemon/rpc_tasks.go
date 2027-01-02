@@ -23,11 +23,12 @@ const teaBindPollWait = 25 * time.Second
 func (d *Daemon) initTasks() error {
 	dir := filepath.Join(filepath.Dir(d.opts.StatePath), "tasks")
 	mgr, err := tasks.NewManager(tasks.Config{
-		Dir:                     dir,
-		Registry:                d.agents,
-		TeaHost:                 daemonTeaHost{d: d},
-		HerdrHost:               daemonHerdrHost{d: d},
-		AgyTrustedWorktreeRepos: d.opts.AgyTrustedWorktreeRepos,
+		Dir:                         dir,
+		Registry:                    d.agents,
+		TeaHost:                     daemonTeaHost{d: d},
+		HerdrHost:                   daemonHerdrHost{d: d},
+		AgyTrustedWorktreeRepos:     d.opts.AgyTrustedWorktreeRepos,
+		AgyAutoApproveWorktreeRepos: d.opts.AgyAutoApproveWorktreeRepos,
 		OnUpsert: func(sum proto.TaskSummary) {
 			d.broadcastTaskEvent("task.upsert", sum.TokenID, sum.Cwd, sum)
 		},

@@ -67,7 +67,7 @@ func (s *herdrTaskState) bufferEarlyLocked(addr string, item earlyHerdrEvent) {
 	s.earlyByAddr[addr] = append(list, item)
 }
 
-func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams, trustedCwd, settingsJSON string) (hcclient.RunParams, error) {
+func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams, trustedCwd, settingsJSON string, autoApprove bool) (hcclient.RunParams, error) {
 	if req.Agent != "agy" {
 		return hcclient.RunParams{}, fmt.Errorf("%w: backend=herdr is not yet supported for %s (supported: tea, agy); use backend=cli-json", ErrInvalidParams, req.Agent)
 	}
@@ -85,6 +85,9 @@ func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams, trusted
 	if trustedCwd != "" && settingsJSON != "" {
 		argv = append(argv, "--settings", settingsJSON)
 		cwd = trustedCwd
+		if autoApprove && strings.TrimSpace(req.SessionID) == "" {
+			argv = append(argv, "--dangerously-skip-permissions")
+		}
 	}
 	argv = append(argv, "--prompt-interactive="+req.Prompt)
 	labels := map[string]string{
@@ -106,6 +109,20 @@ func buildHerdrAgentRunParams(taskID string, req proto.TaskCreateParams, trusted
 	}, nil
 }
 
+func (m *Manager) agyHerdrLaunchPolicy(ctx context.Context, req proto.TaskCreateParams) (string, string, bool) {
+	if req.Agent != "agy" || req.Backend != proto.TaskBackendHerdr {
+		return "", "", false
+	}
+	cwd, repoRoot, settings, ok := resolveAgyHerdrWorktree(ctx, req.Cwd, m.agyTrustedWorktreeRepos)
+	if !ok {
+		return "", "", false
+	}
+	// Require separate owner enrollment, a linked worktree and a fresh conversation.
+	autoApprove := cwd != repoRoot && strings.TrimSpace(req.SessionID) == "" &&
+		isEnrolledRepoRoot(repoRoot, m.agyAutoApproveWorktreeRepos)
+	return cwd, settings, autoApprove
+}
+
 func (m *Manager) runHerdrTask(taskID, ownerTokenID string, req proto.TaskCreateParams) {
 	timeout := time.Duration(req.TimeoutSec * float64(time.Second))
 	runCtx, cancel := context.WithTimeout(m.ctx, timeout)
@@ -119,13 +136,8 @@ func (m *Manager) runHerdrTask(taskID, ownerTokenID string, req proto.TaskCreate
 	}()
 
 	m.transitionRunning(taskID)
-	var trustedCwd, settingsJSON string
-	if req.Agent == "agy" && req.Backend == proto.TaskBackendHerdr && len(m.agyTrustedWorktreeRepos) > 0 {
-		if cwd, settings, ok := resolveAgyHerdrTrustSettings(runCtx, req.Cwd, m.agyTrustedWorktreeRepos); ok {
-			trustedCwd, settingsJSON = cwd, settings
-		}
-	}
-	runParams, err := buildHerdrAgentRunParams(taskID, req, trustedCwd, settingsJSON)
+	trustedCwd, settingsJSON, autoApprove := m.agyHerdrLaunchPolicy(runCtx, req)
+	runParams, err := buildHerdrAgentRunParams(taskID, req, trustedCwd, settingsJSON, autoApprove)
 	if err != nil {
 		m.finishHerdrTerminalFailure(taskID, err.Error(), nil)
 		return
