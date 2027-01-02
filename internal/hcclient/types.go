@@ -32,22 +32,26 @@ type ServerStatusResult struct {
 
 // Terminal mirrors hc 0.1.23 Terminal OpenRPC schema fields used by tea-hc.
 type Terminal struct {
-	Address    string            `json:"address"`
-	Name       *string           `json:"name,omitempty"`
-	Title      string            `json:"title"`
-	Cwd        string            `json:"cwd"`
-	Cols       uint16            `json:"cols"`
-	Rows       uint16            `json:"rows"`
-	PID        *int              `json:"pid,omitempty"`
-	Status     json.RawMessage   `json:"status,omitempty"`
-	State      string            `json:"state,omitempty"`
-	Keep       bool              `json:"keep,omitempty"`
-	Turn       uint64            `json:"turn,omitempty"`
-	ExitCode   *int              `json:"exit_code,omitempty"`
-	Signal     *int              `json:"signal,omitempty"`
-	CreatedMs  uint64            `json:"created_ms,omitempty"`
-	FinishedMs *uint64           `json:"finished_ms,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
+	Address    string              `json:"address"`
+	Name       *string             `json:"name,omitempty"`
+	Title      string              `json:"title"`
+	Cwd        string              `json:"cwd"`
+	Cols       uint16              `json:"cols"`
+	Rows       uint16              `json:"rows"`
+	PID        *int                `json:"pid,omitempty"`
+	Status     json.RawMessage     `json:"status,omitempty"`
+	StatusMs   *uint64             `json:"status_ms,omitempty"`
+	Reported   bool                `json:"reported,omitempty"`
+	Records    map[string]HCStatus `json:"records,omitempty"`
+	State      string              `json:"state,omitempty"`
+	Reason     *string             `json:"reason,omitempty"`
+	Keep       bool                `json:"keep,omitempty"`
+	Turn       uint64              `json:"turn,omitempty"`
+	ExitCode   *int                `json:"exit_code,omitempty"`
+	Signal     *int                `json:"signal,omitempty"`
+	CreatedMs  uint64              `json:"created_ms,omitempty"`
+	FinishedMs *uint64             `json:"finished_ms,omitempty"`
+	Labels     map[string]string   `json:"labels,omitempty"`
 }
 
 func (s HCStatus) hasContent() bool {
@@ -94,6 +98,7 @@ type RunParams struct {
 	Cwd      string            `json:"cwd,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
 	NoParent bool              `json:"no_parent,omitempty"`
+	NoNotify bool              `json:"no_notify,omitempty"`
 	Keep     bool              `json:"keep,omitempty"`
 	Labels   map[string]string `json:"labels,omitempty"`
 }
@@ -258,6 +263,7 @@ func (t *Terminal) applyFinishedDelta(data json.RawMessage) bool {
 		ExitCode   *int    `json:"exit_code"`
 		Signal     *int    `json:"signal"`
 		FinishedMs *uint64 `json:"finished_ms"`
+		Reason     *string `json:"reason"`
 	}
 	if json.Unmarshal(data, &p) != nil {
 		return false
@@ -266,6 +272,9 @@ func (t *Terminal) applyFinishedDelta(data json.RawMessage) bool {
 	t.ExitCode = p.ExitCode
 	t.Signal = p.Signal
 	t.FinishedMs = p.FinishedMs
+	if p.Reason != nil {
+		t.Reason = p.Reason
+	}
 	return true
 }
 
@@ -304,19 +313,39 @@ func (t *Terminal) applySizeDelta(data json.RawMessage) bool {
 	return true
 }
 
+type statusDeltaPayload struct {
+	Status   json.RawMessage     `json:"status"`
+	Reported *bool               `json:"reported"`
+	StatusMs *uint64             `json:"status_ms"`
+	Records  map[string]HCStatus `json:"records"`
+}
+
 func (t *Terminal) applyStatusDelta(data json.RawMessage) bool {
-	var p struct {
-		Status json.RawMessage `json:"status"`
-	}
-	if json.Unmarshal(data, &p) == nil && len(p.Status) > 0 {
-		t.Status = p.Status
+	var p statusDeltaPayload
+	if json.Unmarshal(data, &p) == nil && (len(p.Status) > 0 || p.Reported != nil || p.StatusMs != nil || p.Records != nil) {
+		t.applyStatusPayload(p)
 		return true
 	}
-	if len(data) > 0 {
-		t.Status = append([]byte(nil), data...)
-		return true
+	if len(data) == 0 {
+		return false
 	}
-	return false
+	t.Status = append([]byte(nil), data...)
+	return true
+}
+
+func (t *Terminal) applyStatusPayload(p statusDeltaPayload) {
+	if len(p.Status) > 0 {
+		t.Status = append([]byte(nil), p.Status...)
+	}
+	if p.Reported != nil {
+		t.Reported = *p.Reported
+	}
+	if p.StatusMs != nil {
+		t.StatusMs = p.StatusMs
+	}
+	if p.Records != nil {
+		t.Records = p.Records
+	}
 }
 
 func (t *Terminal) applyLabelsDelta(data json.RawMessage) bool {

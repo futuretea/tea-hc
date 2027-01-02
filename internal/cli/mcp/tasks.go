@@ -26,6 +26,7 @@ func (s *Server) toolAsyncAsk(ctx context.Context, p mcpAskArgs) (string, bool) 
 	defer cancel()
 	raw, err := s.client.Request(rctx, "task.create", proto.TaskCreateParams{
 		Agent:          strings.ToLower(strings.TrimSpace(p.Agent)),
+		Backend:        strings.ToLower(strings.TrimSpace(p.Backend)),
 		Prompt:         p.Prompt,
 		Cwd:            strings.TrimSpace(p.Cwd),
 		SessionID:      strings.TrimSpace(p.SessionID),

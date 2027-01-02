@@ -149,7 +149,7 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 		TokenID:         cs.policy.TokenID,
 		Capabilities:    cs.policy.Capabilities(),
 		AllowedRoots:    append([]string(nil), cs.policy.AllowedRoots...),
-		AvailableAgents: d.agents.Capabilities(),
+		AvailableAgents: d.availableAgentCaps(),
 	}, nil, nil
 }
 

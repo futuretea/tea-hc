@@ -335,3 +335,36 @@ func TestSubscribeParsesRealHerdrCoreEventWireFormat(t *testing.T) {
 		t.Fatalf("unexpected removed event: %+v", got[4])
 	}
 }
+
+func TestApplyStatusAndFinishedDeltaHC0123(t *testing.T) {
+	term := hcclient.Terminal{Address: "t1", State: "live"}
+	if !term.ApplyEventDelta("status", json.RawMessage(`{"records":{"sub":{"state":"working"}},"reported":true,"status":{"app":"agy","kind":"permission","msg":"Trust /repo?","state":"blocked","title":"Workspace trust"},"status_ms":1798882824620}`)) {
+		t.Fatalf("expected status delta applied")
+	}
+	st := term.ParsedStatus()
+	if !term.Reported || term.StatusMs == nil || *term.StatusMs != 1798882824620 || st == nil || st.State != "blocked" || st.Kind != "permission" || st.Msg != "Trust /repo?" {
+		t.Fatalf("unexpected parsed status after delta: term=%+v st=%+v", term, st)
+	}
+	if term.Records["sub"].State != "working" {
+		t.Fatalf("expected records preserved, got %+v", term.Records)
+	}
+	if !term.ApplyEventDelta("turn", json.RawMessage(`{"state":"done","turn":2}`)) || term.Turn != 2 {
+		t.Fatalf("expected turn delta applied, got %+v", term)
+	}
+	if !term.ApplyEventDelta("status", json.RawMessage(`{"records":{},"reported":true,"status":null,"status_ms":1798882825446}`)) {
+		t.Fatalf("expected null status clear delta applied")
+	}
+	if term.ParsedStatus() != nil || !term.Reported {
+		t.Fatalf("expected cleared status while preserving reported=true: term=%+v st=%+v", term, term.ParsedStatus())
+	}
+	if !term.ApplyEventDelta("finished", json.RawMessage(`{"exit_code":0,"finished_ms":1798882825446,"reason":"exited","signal":null}`)) {
+		t.Fatalf("expected finished delta applied")
+	}
+	if term.State != "finished" || term.Reason == nil || *term.Reason != "exited" || term.ExitCode == nil || *term.ExitCode != 0 {
+		t.Fatalf("unexpected finished terminal state: %+v", term)
+	}
+	unreported := hcclient.Terminal{Address: "t2", State: "live"}
+	if !unreported.ApplyEventDelta("status", json.RawMessage(`{"status":{"state":"done"}}`)) || unreported.Reported {
+		t.Fatalf("omitted reported field must NOT promote Reported=true: %+v", unreported)
+	}
+}

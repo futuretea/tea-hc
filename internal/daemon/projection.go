@@ -98,48 +98,6 @@ func (d *Daemon) dispatchNotifyAsync(ev notify.Event) {
 	}()
 }
 
-func extractSettledSummary(raw json.RawMessage) string {
-	var p struct {
-		Text  string `json:"text"`
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal(raw, &p)
-	s := p.Text
-	if p.Error != "" {
-		s = p.Error
-	}
-	runes := []rune(s)
-	if len(runes) > 200 {
-		s = string(runes[:200])
-	}
-	return s
-}
-
-func extractInteractionMeta(raw json.RawMessage) (string, string) {
-	var p struct {
-		Request struct {
-			RequestID string `json:"requestId"`
-			Title     string `json:"title"`
-			Kind      string `json:"kind"`
-		} `json:"request"`
-	}
-	_ = json.Unmarshal(raw, &p)
-	title := p.Request.Title
-	if title == "" {
-		title = p.Request.Kind
-	}
-	return p.Request.RequestID, title
-}
-
-func extractInteractionClosedMeta(raw json.RawMessage) (string, string) {
-	var p struct {
-		RequestID string `json:"requestId"`
-		Reason    string `json:"reason"`
-	}
-	_ = json.Unmarshal(raw, &p)
-	return p.RequestID, p.Reason
-}
-
 func (d *Daemon) buildSingleSession(key string) *proto.SessionItem {
 	teaSnap, hasTea := d.bridge.Get(key)
 	var term hcclient.Terminal
@@ -342,6 +300,9 @@ func (d *Daemon) replaceTerminals(terms []hcclient.Terminal) {
 	}
 	d.projMu.Unlock()
 	d.pruneSessionOwners(terms)
+	if d.tasks != nil {
+		d.tasks.OnHerdrSnapshot(terms)
+	}
 }
 
 func resolveEventAddress(ev hcclient.EventNotification) string {
@@ -391,9 +352,12 @@ func (d *Daemon) applyHCTerminalRemoved(ev hcclient.EventNotification) {
 		return
 	}
 	d.projMu.Lock()
-	prev := d.terminals[addr]
+	prev, hadPrev := d.terminals[addr]
 	delete(d.terminals, addr)
 	d.projMu.Unlock()
+	if d.tasks != nil {
+		d.tasks.OnHerdrEvent(ev, prev, hadPrev)
+	}
 	key := "hc:" + addr
 	d.clearSessionOwner(key)
 	removedCwd := prev.Cwd
@@ -412,6 +376,7 @@ func (d *Daemon) applyHCTerminalUpdate(ev hcclient.EventNotification) {
 		d.projMu.Lock()
 		d.terminals[ev.Terminal.Address] = *ev.Terminal
 		d.projMu.Unlock()
+		d.forwardHerdrTaskEvent(ev, *ev.Terminal, true)
 		d.broadcastUpsert("hc:" + ev.Terminal.Address)
 		return
 	}
@@ -419,24 +384,35 @@ func (d *Daemon) applyHCTerminalUpdate(ev hcclient.EventNotification) {
 	if addr == "" {
 		return
 	}
+	cur, changed, becameBlocked := d.mutateTerminalDelta(addr, ev)
+	if !changed {
+		return
+	}
+	d.forwardHerdrTaskEvent(ev, cur, true)
+	key := "hc:" + addr
+	d.broadcastUpsert(key)
+	if becameBlocked {
+		d.notifyHCTerminalBlocked(key, cur.ParsedStatus())
+	}
+}
+
+func (d *Daemon) mutateTerminalDelta(addr string, ev hcclient.EventNotification) (hcclient.Terminal, bool, bool) {
 	d.projMu.Lock()
+	defer d.projMu.Unlock()
 	cur, ok := d.terminals[addr]
 	if !ok {
-		d.projMu.Unlock()
-		return
+		return hcclient.Terminal{}, false, false
 	}
 	wasBlocked := isHCStatusBlocked(cur.ParsedStatus())
 	changed := cur.ApplyEventDelta(ev.Kind, ev.Data)
-	nowBlocked := isHCStatusBlocked(cur.ParsedStatus())
 	if changed {
 		d.terminals[addr] = cur
 	}
-	d.projMu.Unlock()
-	if changed {
-		key := "hc:" + addr
-		d.broadcastUpsert(key)
-		if !wasBlocked && nowBlocked {
-			d.notifyHCTerminalBlocked(key, cur.ParsedStatus())
-		}
+	return cur, changed, changed && !wasBlocked && isHCStatusBlocked(cur.ParsedStatus())
+}
+
+func (d *Daemon) forwardHerdrTaskEvent(ev hcclient.EventNotification, term hcclient.Terminal, hasTerm bool) {
+	if d.tasks != nil {
+		d.tasks.OnHerdrEvent(ev, term, hasTerm)
 	}
 }

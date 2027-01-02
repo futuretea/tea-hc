@@ -196,11 +196,14 @@ export type TaskStatus =
 export interface TaskSummary {
   id: string;
   agent: string;
+  backend?: string;
   protocol?: string;
   status: TaskStatus;
   cwd?: string;
   model?: string;
   sessionId?: string;
+  nativeSessionId?: string;
+  hcTerminalId?: string;
   teaSessionId?: string;
   pendingRequestId?: string;
   pendingDetail?: string;

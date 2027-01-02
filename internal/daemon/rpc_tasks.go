@@ -23,9 +23,10 @@ const teaBindPollWait = 25 * time.Second
 func (d *Daemon) initTasks() error {
 	dir := filepath.Join(filepath.Dir(d.opts.StatePath), "tasks")
 	mgr, err := tasks.NewManager(tasks.Config{
-		Dir:      dir,
-		Registry: d.agents,
-		TeaHost:  daemonTeaHost{d: d},
+		Dir:       dir,
+		Registry:  d.agents,
+		TeaHost:   daemonTeaHost{d: d},
+		HerdrHost: daemonHerdrHost{d: d},
 		OnUpsert: func(sum proto.TaskSummary) {
 			d.broadcastTaskEvent("task.upsert", sum.TokenID, sum.Cwd, sum)
 		},
@@ -238,6 +239,14 @@ func (h daemonTeaHost) SessionCwd(sessionID string) string {
 	return cwd
 }
 
+func (h daemonTeaHost) NativeSessionID(sessionID string) string {
+	snap, ok := h.d.bridge.Get(normalizeMaybeHCSession(sessionID))
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(snap.SessionID)
+}
+
 func (h daemonTeaHost) TeaAvailable() bool {
 	if !h.d.hcOnline.Load() {
 		return false
@@ -356,4 +365,71 @@ func (h daemonTeaHost) LatestTeaAssistantText(sessionID string) string {
 		}
 	}
 	return ""
+}
+
+type daemonHerdrHost struct {
+	d *Daemon
+}
+
+func (h daemonHerdrHost) HerdrAvailable() bool {
+	return h.d.hcOnline.Load()
+}
+
+func (h daemonHerdrHost) CreateHerdrTerminal(ctx context.Context, params hcclient.RunParams, ownerTokenID string) (hcclient.Terminal, error) {
+	term, err := h.d.hc.RunTerminal(ctx, params)
+	if err != nil {
+		return hcclient.Terminal{}, err
+	}
+	sid := "hc:" + term.Address
+	h.d.projMu.Lock()
+	if cur, exists := h.d.terminals[term.Address]; exists {
+		if !cur.Reported && term.Reported {
+			h.d.terminals[term.Address] = term
+		} else {
+			term = cur
+		}
+	} else {
+		h.d.terminals[term.Address] = term
+	}
+	h.d.projMu.Unlock()
+	h.d.setSessionOwner(sid, ownerTokenID)
+	if item := h.d.buildSingleSession(sid); item != nil {
+		h.d.broadcastScopedEvent("session.upsert", item.Cwd, item)
+	}
+	return term, nil
+}
+
+func (h daemonHerdrHost) InterruptHerdrTerminal(ctx context.Context, addr string) (hcclient.InterruptResult, error) {
+	timeout := 3.0
+	return h.d.hc.InterruptTerminal(ctx, hcclient.InterruptParams{Terminal: addr, Timeout: &timeout})
+}
+
+func (h daemonHerdrHost) KillHerdrTerminal(ctx context.Context, addr string, remove bool) error {
+	if err := h.d.hc.KillTerminal(ctx, addr); err != nil {
+		return err
+	}
+	if remove {
+		h.d.tryRemoveTerminal(ctx, addr)
+	}
+	return nil
+}
+
+func (d *Daemon) availableAgentCaps() []proto.AgentCapability {
+	caps := d.agents.Capabilities()
+	if d.hcOnline.Load() {
+		return caps
+	}
+	for i := range caps {
+		if caps[i].Name == "tea" || len(caps[i].SupportedBackends) == 0 {
+			continue
+		}
+		filtered := make([]string, 0, len(caps[i].SupportedBackends))
+		for _, b := range caps[i].SupportedBackends {
+			if b != proto.TaskBackendHerdr {
+				filtered = append(filtered, b)
+			}
+		}
+		caps[i].SupportedBackends = filtered
+	}
+	return caps
 }

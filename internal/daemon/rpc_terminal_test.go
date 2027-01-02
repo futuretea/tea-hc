@@ -357,3 +357,219 @@ func TestDaemonAsyncTaskRPCsPolicyAndIsolation(t *testing.T) {
 		t.Fatalf("expected redacted command task:agy in audit log, got %s", string(rawAudit))
 	}
 }
+
+type eventedFakeHC struct {
+	fakeHCBackend
+	evCh chan hcclient.EventNotification
+}
+
+func newEventedFakeHC() *eventedFakeHC {
+	return &eventedFakeHC{evCh: make(chan hcclient.EventNotification, 32)}
+}
+
+func (f *eventedFakeHC) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
+	ch := make(chan hcclient.EventNotification, 32)
+	go func() {
+		defer close(ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-f.evCh:
+				select {
+				case ch <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return nil, 1, ch, func() error { return nil }, nil
+}
+
+func (f *eventedFakeHC) RunTerminal(_ context.Context, params hcclient.RunParams) (hcclient.Terminal, error) {
+	f.mu.Lock()
+	f.lastRun = params
+	t := hcclient.Terminal{
+		Address: "t42",
+		Title:   "agy",
+		Cwd:     params.Cwd,
+		Cols:    200,
+		Rows:    120,
+		State:   "live",
+		Keep:    params.Keep,
+		Labels:  params.Labels,
+	}
+	f.terms = append(f.terms, t)
+	f.mu.Unlock()
+	f.evCh <- hcclient.EventNotification{Kind: "created", Address: t.Address, Terminal: &t}
+	return t, nil
+}
+
+func TestDaemonHerdrAgyTaskRPCsReconnectAndPolicyBoundary(t *testing.T) {
+	dir := shortTempDir(t)
+	binDir := filepath.Join(dir, "bin")
+	workDir := filepath.Join(dir, "work")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\ntrue\n"), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	hc := newEventedFakeHC()
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      hc,
+		AgentRegistry:  agents.DefaultRegistry("nonexistent-tea"),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	dial := func(code string, isPrimary bool) *hostclient.Client {
+		t.Helper()
+		prof := hostclient.HostProfile{ID: "t", ConnectCode: code, IsLocal: isPrimary}
+		if isPrimary {
+			prof.LocalURL = d.LocalURL()
+		} else {
+			prof.LANURL = d.LocalURL()
+		}
+		c, _, err := hostclient.DialOneShot(ctx, prof, hostclient.ClientOptions{})
+		if err != nil {
+			t.Fatalf("DialOneShot: %v", err)
+		}
+		return c
+	}
+
+	admin := dial(d.StateSnapshot().ConnectCode, true)
+	defer admin.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. host.info advertises herdr + cli-json backends for agy when hc is online.
+	rawInfo, err := admin.Request(ctx, "host.info", nil)
+	if err != nil {
+		t.Fatalf("host.info: %v", err)
+	}
+	if !strings.Contains(string(rawInfo), `"name":"agy"`) || !strings.Contains(string(rawInfo), `"herdr"`) {
+		t.Fatalf("expected agy herdr backend advertised in host.info, got %s", rawInfo)
+	}
+
+	// 2. Mint a scoped agent token with allowAgent=true, allowTerminal=false, allowApprove=false, allowedRoots=[workDir].
+	yes, no := true, false
+	rawTok, err := admin.Request(ctx, "token.create", proto.TokenCreateParams{
+		Label: "herdr-agent", Role: daemon.RoleAgent, AllowedRoots: []string{workDir},
+		AllowExec: false, AllowTerminal: &no, AllowAgent: &yes, AllowApprove: false,
+	})
+	if err != nil {
+		t.Fatalf("token.create: %v", err)
+	}
+	var tokRes proto.TokenCreateResult
+	_ = json.Unmarshal(rawTok, &tokRes)
+	var agentCode string
+	for _, tok := range d.StateSnapshot().Tokens {
+		if tok.ID == tokRes.Token.ID {
+			agentCode = tok.ConnectCode
+		}
+	}
+
+	c1 := dial(agentCode, false)
+	rawCreate, err := c1.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "inspect repo",
+		Cwd: workDir, IdempotencyKey: "herdr-e2e-1", TimeoutSec: 120,
+	})
+	if err != nil {
+		t.Fatalf("task.create herdr agy: %v", err)
+	}
+	var created proto.TaskCreateResult
+	_ = json.Unmarshal(rawCreate, &created)
+	_ = c1.Close()
+
+	// 3. Reconnect on fresh client with same idempotencyKey -> deduplicated, same hcTerminalId, zero duplicate terminals.
+	c2 := dial(agentCode, false)
+	defer c2.Close()
+	for range 40 {
+		rawSt, _ := c2.Request(ctx, "task.status", proto.TaskIDParams{TaskID: created.Task.ID})
+		var st proto.TaskDetail
+		if json.Unmarshal(rawSt, &st) == nil && st.HCTerminalID == "t42" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rawDup, err := c2.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent: "agy", Backend: proto.TaskBackendHerdr, Prompt: "inspect repo",
+		Cwd: workDir, IdempotencyKey: "herdr-e2e-1", TimeoutSec: 120,
+	})
+	if err != nil {
+		t.Fatalf("dedup task.create: %v", err)
+	}
+	var dup proto.TaskCreateResult
+	_ = json.Unmarshal(rawDup, &dup)
+	if !dup.Deduplicated || dup.Task.ID != created.Task.ID || dup.Task.HCTerminalID != "t42" || dup.Task.Backend != proto.TaskBackendHerdr {
+		t.Fatalf("unexpected dedup task: %+v", dup)
+	}
+
+	// 4. OSC 7501 blocked -> task.wait returns pending_interaction; agent token STILL cannot bypass terminal/approve gates!
+	hc.evCh <- hcclient.EventNotification{
+		Kind: "status", Address: "t42",
+		Data: json.RawMessage(`{"reported":true,"status":{"app":"agy","kind":"permission","msg":"Trust folder?","state":"blocked","title":"Workspace trust"},"status_ms":1001}`),
+	}
+	rawWait1, err := c2.Request(ctx, "task.wait", proto.TaskWaitParams{TaskID: created.Task.ID, TimeoutSec: 5})
+	if err != nil {
+		t.Fatalf("task.wait blocked: %v", err)
+	}
+	var w1 proto.TaskWaitResult
+	_ = json.Unmarshal(rawWait1, &w1)
+	if w1.Done || w1.Task.Status != proto.TaskStatusPendingInteraction || w1.Task.HCTerminalID != "t42" || w1.Task.ApprovalSupported {
+		t.Fatalf("unexpected blocked wait result: %+v", w1)
+	}
+
+	for _, check := range []struct {
+		method string
+		params any
+	}{
+		{"terminal.send", proto.TerminalSendParams{SessionID: "hc:t42", Text: "y", Force: true}},
+		{"terminal.keys", proto.TerminalKeysParams{SessionID: "hc:t42", Keys: []string{"enter"}}},
+		{"interaction.respond", proto.InteractionRespondParams{SessionID: "hc:t42", RequestID: "fake", Response: json.RawMessage(`{"kind":"approved"}`)}},
+	} {
+		_, err := c2.Request(ctx, check.method, check.params)
+		var rpcErr *hostclient.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != "forbidden" {
+			t.Fatalf("expected forbidden for %s under allowTerminal=false/allowApprove=false, got %v", check.method, err)
+		}
+	}
+
+	// 5. Human confirms in Herdr -> working -> done -> task.wait returns succeeded!
+	hc.evCh <- hcclient.EventNotification{
+		Kind: "status", Address: "t42",
+		Data: json.RawMessage(`{"reported":true,"status":{"app":"agy","msg":"Inspecting","state":"working","title":"Inspect"},"status_ms":1002}`),
+	}
+	for range 50 {
+		rawSt, _ := c2.Request(ctx, "task.status", proto.TaskIDParams{TaskID: created.Task.ID})
+		var st proto.TaskDetail
+		if json.Unmarshal(rawSt, &st) == nil && st.Status == proto.TaskStatusRunning {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	hc.evCh <- hcclient.EventNotification{
+		Kind: "status", Address: "t42",
+		Data: json.RawMessage(`{"reported":true,"status":{"app":"agy","msg":"Repo clean","state":"done","title":"Inspect"},"status_ms":1003}`),
+	}
+	rawWait2, err := c2.Request(ctx, "task.wait", proto.TaskWaitParams{TaskID: created.Task.ID, TimeoutSec: 5})
+	if err != nil {
+		t.Fatalf("task.wait done: %v", err)
+	}
+	var w2 proto.TaskWaitResult
+	_ = json.Unmarshal(rawWait2, &w2)
+	if !w2.Done || w2.Task.Status != proto.TaskStatusSucceeded || w2.Task.Reply != "Repo clean" || w2.Task.HCTerminalID != "t42" {
+		t.Fatalf("unexpected done wait result: %+v", w2)
+	}
+}

@@ -21,6 +21,7 @@ func normalizeMCPSessionID(raw string) string {
 type mcpAskArgs struct {
 	Prompt         string  `json:"prompt"`
 	Agent          string  `json:"agent"`
+	Backend        string  `json:"backend"`
 	Model          string  `json:"model"`
 	Cwd            string  `json:"cwd"`
 	SessionID      string  `json:"sessionId"`
@@ -39,26 +40,32 @@ func (s *Server) toolAsk(ctx context.Context, args json.RawMessage) (string, boo
 	if p.Async {
 		return s.toolAsyncAsk(ctx, p)
 	}
-	agentName := strings.ToLower(strings.TrimSpace(p.Agent))
-	if agentName == "" {
-		agentName = "auto"
+	if b := strings.ToLower(strings.TrimSpace(p.Backend)); b != "" && b != "auto" {
+		return "backend requires async=true", true
 	}
-	if agentName == "auto" {
-		sid := strings.TrimSpace(p.SessionID)
-		if sid != "" {
-			if strings.HasPrefix(sid, "hc:") || strings.HasPrefix(sid, "tea:") {
-				agentName = "tea"
-			} else {
-				return "agent is required when resuming a non-tea sessionId (e.g. agent=\"codex\")", true
-			}
-		} else {
-			agentName = s.resolveMCPAutoAgent(ctx)
-		}
+	agentName, errMsg := s.resolveSyncMCPAgent(ctx, p)
+	if errMsg != "" {
+		return errMsg, true
 	}
 	if agentName != "tea" {
 		return s.toolAdapterAsk(ctx, agentName, p)
 	}
 	return s.toolTeaAsk(ctx, p)
+}
+
+func (s *Server) resolveSyncMCPAgent(ctx context.Context, p mcpAskArgs) (string, string) {
+	agentName := strings.ToLower(strings.TrimSpace(p.Agent))
+	if agentName != "" && agentName != "auto" {
+		return agentName, ""
+	}
+	sid := strings.TrimSpace(p.SessionID)
+	if sid == "" {
+		return s.resolveMCPAutoAgent(ctx), ""
+	}
+	if strings.HasPrefix(sid, "hc:") || strings.HasPrefix(sid, "tea:") {
+		return "tea", ""
+	}
+	return "", `agent is required when resuming a non-tea sessionId (e.g. agent="codex")`
 }
 
 func (s *Server) resolveMCPAutoAgent(ctx context.Context) string {

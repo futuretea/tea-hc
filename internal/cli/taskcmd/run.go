@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/futuretea/tea-hc/internal/hostclient"
@@ -132,20 +131,6 @@ func emitTaskList(raw json.RawMessage, d Deps) int {
 	return ExitOK
 }
 
-// PrintTaskTable renders a compact table of task summaries.
-func PrintTaskTable(w io.Writer, tasks []proto.TaskSummary) {
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tAGENT\tSTATUS\tSESSION\tUPDATED")
-	for _, t := range tasks {
-		sess := t.SessionID
-		if sess == "" {
-			sess = "-"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.Agent, t.Status, sess, t.UpdatedAt)
-	}
-	_ = tw.Flush()
-}
-
 func runStatus(ctx context.Context, args []string, d Deps, resultMode bool) int {
 	name, method := statusCommandMeta(resultMode)
 	taskID, code := parseSingleTaskID(name, args, d)
@@ -207,51 +192,6 @@ func emitTaskDetail(detail proto.TaskDetail, resultMode bool, d Deps) int {
 	}
 	emitTaskStatusPlain(detail, d)
 	return ExitOK
-}
-
-func emitTaskStatusPlain(t proto.TaskDetail, d Deps) {
-	fmt.Fprintf(d.Stdout, "id: %s\nagent: %s (%s)\nstatus: %s\n", t.ID, t.Agent, t.Protocol, t.Status)
-	if t.Cwd != "" {
-		fmt.Fprintf(d.Stdout, "cwd: %s\n", t.Cwd)
-	}
-	if t.SessionID != "" {
-		fmt.Fprintf(d.Stdout, "sessionId: %s\n", t.SessionID)
-	}
-	if t.PendingRequestID != "" {
-		fmt.Fprintf(d.Stdout, "pendingRequestId: %s\n", t.PendingRequestID)
-	}
-	if t.PendingDetail != "" {
-		fmt.Fprintf(d.Stdout, "pendingDetail: %s\n", t.PendingDetail)
-	}
-	fmt.Fprintf(d.Stdout, "approvalSupported: %t\nlogBytes: %d\ncreatedAt: %s\nupdatedAt: %s\n",
-		t.ApprovalSupported, t.LogBytes, t.CreatedAt, t.UpdatedAt)
-	if t.FinishedAt != "" {
-		fmt.Fprintf(d.Stdout, "finishedAt: %s\n", t.FinishedAt)
-	}
-	if t.Error != "" {
-		fmt.Fprintf(d.Stdout, "error: %s\n", t.Error)
-	}
-}
-
-func emitTaskResultPlain(t proto.TaskDetail, d Deps) int {
-	if t.Error != "" {
-		fmt.Fprintf(d.Stderr, "tea-hc task result (%s): %s\n", t.Status, t.Error)
-	}
-	if t.Status == proto.TaskStatusPendingInteraction {
-		if t.TeaSessionID != "" && t.PendingRequestID != "" {
-			fmt.Fprintf(d.Stderr, "tea-hc task (%s): pending interaction %s on %s; resolve with 'tea-hc respond %s %s ...'\n",
-				t.ID, t.PendingRequestID, t.TeaSessionID, t.TeaSessionID, t.PendingRequestID)
-		} else if t.PendingDetail != "" {
-			fmt.Fprintf(d.Stderr, "tea-hc task (%s): pending approval/permission: %s\n", t.ID, t.PendingDetail)
-		}
-	}
-	if t.Reply != "" {
-		fmt.Fprintln(d.Stdout, t.Reply)
-	}
-	if t.SessionID != "" {
-		fmt.Fprintf(d.Stderr, "session: %s (agent=%s, status=%s)\n", t.SessionID, t.Agent, t.Status)
-	}
-	return exitCodeForTaskStatus(t.Status)
 }
 
 func runCancel(ctx context.Context, args []string, d Deps) int {
