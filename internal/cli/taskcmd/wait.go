@@ -65,14 +65,20 @@ func fetchLogsOnce(ctx context.Context, client *hostclient.Client, secrets []str
 func followTaskLogs(ctx context.Context, client *hostclient.Client, secrets []string, taskID string, offset int64, limit, tail int, d Deps) int {
 	curOffset := offset
 	first := true
+	var doneCode int
+	var done bool
 	for {
+		// Only an EOF observed after the stopping status includes the final output.
+		if !done {
+			doneCode, done = checkFollowFinished(ctx, client, taskID)
+		}
 		logRes, code := fetchNextLogChunk(ctx, client, secrets, taskID, curOffset, limit, tail, first, d)
 		if code != ExitOK {
 			return code
 		}
 		first = false
 		curOffset = logRes.NextOffset
-		if doneCode, done := checkFollowFinished(ctx, client, taskID, logRes.EOF); done {
+		if done && logRes.EOF {
 			return doneCode
 		}
 		if !sleepCtx(ctx, followPollInterval) {
@@ -99,10 +105,7 @@ func fetchNextLogChunk(ctx context.Context, client *hostclient.Client, secrets [
 	return logRes, ExitOK
 }
 
-func checkFollowFinished(ctx context.Context, client *hostclient.Client, taskID string, logEOF bool) (int, bool) {
-	if !logEOF {
-		return ExitOK, false
-	}
+func checkFollowFinished(ctx context.Context, client *hostclient.Client, taskID string) (int, bool) {
 	sctx, scancel := context.WithTimeout(ctx, defaultRPCTimeout)
 	sraw, err := client.Request(sctx, "task.status", proto.TaskIDParams{TaskID: taskID})
 	scancel()

@@ -14,6 +14,14 @@ const (
 	TaskStatusInterrupted        = "interrupted"
 )
 
+// Explicit execution backends distinguishing where a task runs from its signaling protocol.
+const (
+	TaskBackendAuto    = "auto"
+	TaskBackendHerdr   = "herdr"
+	TaskBackendCLIJSON = "cli-json"
+	TaskBackendACP     = "acp"
+)
+
 // IsTerminalTaskStatus reports whether a task state is final.
 func IsTerminalTaskStatus(status string) bool {
 	switch status {
@@ -33,11 +41,14 @@ func IsActiveTaskStatus(status string) bool {
 type TaskSummary struct {
 	ID                string  `json:"id"`
 	Agent             string  `json:"agent"`
+	Backend           string  `json:"backend,omitempty"`
 	Protocol          string  `json:"protocol,omitempty"`
 	Status            string  `json:"status"`
 	Cwd               string  `json:"cwd,omitempty"`
 	Model             string  `json:"model,omitempty"`
 	SessionID         string  `json:"sessionId,omitempty"`
+	NativeSessionID   string  `json:"nativeSessionId,omitempty"`
+	HCTerminalID      string  `json:"hcTerminalId,omitempty"`
 	TeaSessionID      string  `json:"teaSessionId,omitempty"`
 	PendingRequestID  string  `json:"pendingRequestId,omitempty"`
 	PendingDetail     string  `json:"pendingDetail,omitempty"`
@@ -67,6 +78,7 @@ type TaskDetail struct {
 // TaskCreateParams submits a persistent asynchronous coding-agent task to the host daemon.
 type TaskCreateParams struct {
 	Agent          string  `json:"agent,omitempty"`
+	Backend        string  `json:"backend,omitempty"`
 	Prompt         string  `json:"prompt"`
 	Cwd            string  `json:"cwd,omitempty"`
 	SessionID      string  `json:"sessionId,omitempty"`

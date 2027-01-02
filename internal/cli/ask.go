@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ const (
 
 type askOpts struct {
 	agent          string
+	backend        string
 	model          string
 	cwd            string
 	sessionID      string
@@ -68,6 +70,7 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	fs := newSubFlagSet("ask", g, stdio.Stderr)
 	var o askOpts
 	fs.StringVar(&o.agent, "agent", "auto", "target agent adapter (auto [default], tea, codex, kimi, agy, claude, acp:<name>)")
+	fs.StringVar(&o.backend, "backend", "", "execution backend for --async tasks (auto [default], herdr, cli-json)")
 	fs.StringVar(&o.model, "model", "", "optional model ID override (for non-tea CLI/ACP adapters)")
 	fs.StringVar(&o.cwd, "cwd", "", "working directory on remote host")
 	fs.StringVar(&o.sessionID, "session", "", "reuse an existing agent session/thread ID")
@@ -81,18 +84,14 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 		return askOpts{}, ExitUsage
 	}
 	o.agent = firstNonEmpty(strings.ToLower(o.agent), "auto")
+	o.backend = strings.ToLower(strings.TrimSpace(o.backend))
 	o.model = strings.TrimSpace(o.model)
 	o.cwd = strings.TrimSpace(o.cwd)
 	o.sessionID = strings.TrimSpace(o.sessionID)
 	o.name = strings.TrimSpace(o.name)
 	o.idempotencyKey = strings.TrimSpace(o.idempotencyKey)
-	if o.idempotencyKey != "" && !o.async {
-		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --idempotency-key requires --async")
-		return askOpts{}, ExitUsage
-	}
-	if o.agent == "tea" && o.sessionID != "" && (o.cwd != "" || o.name != "") {
-		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --session cannot be combined with --cwd or --name")
-		return askOpts{}, ExitUsage
+	if code := validateAskOpts(o, stdio.Stderr); code != ExitOK {
+		return askOpts{}, code
 	}
 	prompt, code := readAskPrompt(pos, o.stdin, g.URIStdin, stdio)
 	if code != ExitOK {
@@ -100,6 +99,22 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	}
 	o.prompt = prompt
 	return o, ExitOK
+}
+
+func validateAskOpts(o askOpts, stderr io.Writer) int {
+	if o.idempotencyKey != "" && !o.async {
+		fmt.Fprintln(stderr, "tea-hc ask: --idempotency-key requires --async")
+		return ExitUsage
+	}
+	if o.backend != "" && o.backend != "auto" && !o.async {
+		fmt.Fprintln(stderr, "tea-hc ask: --backend requires --async")
+		return ExitUsage
+	}
+	if o.agent == "tea" && o.sessionID != "" && (o.cwd != "" || o.name != "") {
+		fmt.Fprintln(stderr, "tea-hc ask: --session cannot be combined with --cwd or --name")
+		return ExitUsage
+	}
+	return ExitOK
 }
 
 func readAskPrompt(pos []string, fromStdin, uriStdin bool, stdio IO) (string, int) {

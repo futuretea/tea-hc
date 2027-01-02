@@ -87,7 +87,7 @@ var subcommandHelp = map[string]string{
 	"hosts":     "Usage: tea-hc hosts [--json]\n",
 	"host":      "Usage:\n  tea-hc host add <alias> (--uri-stdin | --uri <uri> | env TEA_HC_PAIR_URI) [--overwrite] [--json]\n  tea-hc host rm <alias|id> --yes [--json]\n",
 	"ls":        "Usage: tea-hc ls [--all] [--host <alias>] [--json]\n",
-	"ask":       "Usage: tea-hc ask [--agent auto|tea|codex|kimi|agy|claude|acp:<name>] [--model <id>] [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--async] [--idempotency-key <key>] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
+	"ask":       "Usage: tea-hc ask [--agent auto|tea|codex|kimi|agy|claude|acp:<name>] [--backend auto|herdr|cli-json] [--model <id>] [--cwd <dir>] [--session <id>] [--name <name>] [--keep] [--async] [--idempotency-key <key>] [--stdin] [--timeout <dur>] [--json] <prompt...>\n",
 	"task":      "Usage:\n  tea-hc task ls [--active] [--status <st>] [--agent <name>] [--limit <N>] [--json]\n  tea-hc task status <taskId> [--json]\n  tea-hc task logs <taskId> [--offset <N>] [--limit <N>] [--tail <N>] [--follow] [--json]\n  tea-hc task wait <taskId> [--timeout <dur>] [--json]\n  tea-hc task result <taskId> [--json]\n  tea-hc task cancel <taskId> --yes [--json]\n  tea-hc task prune [--older-than <dur>] [--keep <N>] --yes [--json]\n",
 	"new":       "Usage: tea-hc new [--kind shell|tea] [--cwd <dir>] [--name <name>] [--cmd <line> | -- <argv...>] [--json]\n",
 	"kill":      "Usage: tea-hc kill <id> --yes [--rm] [--json]\n",

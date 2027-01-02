@@ -276,6 +276,7 @@ func emitAdapterAskPlain(res proto.AgentAskResult, stdio IO) {
 func runAsyncAskFlow(ctx context.Context, tc *targetConn, g globalOpts, opts askOpts, stdio IO) int {
 	params := proto.TaskCreateParams{
 		Agent:          opts.agent,
+		Backend:        opts.backend,
 		Prompt:         opts.prompt,
 		Cwd:            opts.cwd,
 		SessionID:      opts.sessionID,
@@ -302,7 +303,14 @@ func runAsyncAskFlow(ctx context.Context, tc *targetConn, g globalOpts, opts ask
 		return writeJSON(stdio.Stdout, res)
 	}
 	fmt.Fprintln(stdio.Stdout, res.Task.ID)
-	fmt.Fprintf(stdio.Stderr, "task: %s (agent=%s, status=%s, timeout=%.0fs)\n", res.Task.ID, res.Task.Agent, res.Task.Status, res.Task.TimeoutSec)
+	extra := ""
+	if res.Task.Backend != "" {
+		extra += ", backend=" + res.Task.Backend
+	}
+	if res.Task.HCTerminalID != "" {
+		extra += ", terminal=hc:" + res.Task.HCTerminalID
+	}
+	fmt.Fprintf(stdio.Stderr, "task: %s (agent=%s%s, status=%s, timeout=%.0fs)\n", res.Task.ID, res.Task.Agent, extra, res.Task.Status, res.Task.TimeoutSec)
 	return ExitOK
 }
 

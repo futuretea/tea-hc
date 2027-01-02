@@ -23,6 +23,7 @@ function TaskApprovalBanner({
   onOpenTeaSession: (sessionId: string) => void;
 }) {
   if (detail.status !== "pending_interaction") return null;
+  const openSessionID = detail.teaSessionId || (detail.hcTerminalId ? `hc:${detail.hcTerminalId}` : "");
   return (
     <div className="task-banner task-banner-warn" role="status">
       <div>
@@ -33,6 +34,10 @@ function TaskApprovalBanner({
         <button type="button" className="btn-primary btn-xs" onClick={() => onOpenTeaSession(detail.teaSessionId!)}>
           Open Approval Session
         </button>
+      ) : openSessionID ? (
+        <button type="button" className="btn-subtle btn-xs" onClick={() => onOpenTeaSession(openSessionID)}>
+          Open Herdr Terminal ({detail.hcTerminalId || openSessionID})
+        </button>
       ) : (
         <span className="muted-note">Interactive approval unsupported for {detail.agent}</span>
       )}
@@ -40,13 +45,28 @@ function TaskApprovalBanner({
   );
 }
 
+function formatTaskApprovalMode(detail: TaskDetail): string {
+  if (detail.approvalSupported) return "Interactive (tea)";
+  if (detail.hcTerminalId) return "Inspect in Herdr";
+  return "Escalation only";
+}
+
+function formatNativeSession(detail: TaskDetail): string {
+  if (detail.nativeSessionId) return detail.nativeSessionId;
+  if (detail.sessionId && !detail.sessionId.startsWith("hc:")) return detail.sessionId;
+  return "-";
+}
+
 function TaskMetaGrid({ detail }: { detail: TaskDetail }) {
+  const terminalLabel = detail.hcTerminalId ? `hc:${detail.hcTerminalId}` : "-";
   return (
     <dl className="task-meta-grid">
+      <div><dt>Backend</dt><dd className="mono">{detail.backend || "-"}</dd></div>
+      <div><dt>Herdr Terminal</dt><dd className="mono">{terminalLabel}</dd></div>
+      <div><dt>Native Session</dt><dd className="mono">{formatNativeSession(detail)}</dd></div>
       <div><dt>Working Dir</dt><dd className="mono">{detail.cwd || "-"}</dd></div>
-      <div><dt>Session ID</dt><dd className="mono">{detail.sessionId || "-"}</dd></div>
       <div><dt>Timeout</dt><dd>{Math.round(detail.timeoutSec)}s</dd></div>
-      <div><dt>Approval</dt><dd>{detail.approvalSupported ? "Interactive (tea)" : "Escalation only"}</dd></div>
+      <div><dt>Approval</dt><dd>{formatTaskApprovalMode(detail)}</dd></div>
       <div><dt>Created</dt><dd className="mono">{detail.createdAt}</dd></div>
       <div><dt>Finished</dt><dd className="mono">{detail.finishedAt || "In progress"}</dd></div>
     </dl>

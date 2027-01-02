@@ -108,15 +108,31 @@ func (r *Registry) Capabilities() []proto.AgentCapability {
 	out := make([]proto.AgentCapability, 0, len(r.order))
 	for _, name := range r.order {
 		a := r.adapters[name]
+		defBackend, supported := adapterBackends(a.Name(), a.Protocol())
 		out = append(out, proto.AgentCapability{
-			Name:             a.Name(),
-			Available:        a.Available(),
-			Protocol:         a.Protocol(),
-			SupportsSession:  a.SupportsSession(),
-			SupportsApproval: a.SupportsApproval(),
+			Name:              a.Name(),
+			Available:         a.Available(),
+			Protocol:          a.Protocol(),
+			DefaultBackend:    defBackend,
+			SupportedBackends: supported,
+			SupportsSession:   a.SupportsSession(),
+			SupportsApproval:  a.SupportsApproval(),
 		})
 	}
 	return out
+}
+
+func adapterBackends(name, protocol string) (string, []string) {
+	switch name {
+	case "tea":
+		return proto.TaskBackendHerdr, []string{proto.TaskBackendHerdr}
+	case "agy":
+		return proto.TaskBackendCLIJSON, []string{proto.TaskBackendCLIJSON, proto.TaskBackendHerdr}
+	}
+	if protocol == "acp" {
+		return proto.TaskBackendACP, []string{proto.TaskBackendACP}
+	}
+	return proto.TaskBackendCLIJSON, []string{proto.TaskBackendCLIJSON}
 }
 
 // SupportedNames returns all registered adapter names in deterministic order.

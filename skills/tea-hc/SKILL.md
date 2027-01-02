@@ -65,7 +65,8 @@ Pipe multiline input via `--stdin`.
 tea-hc --host <alias> ask --cwd /path/to/repo --json "Summarize failing tests and propose a minimal fix"
 
 # Persistent async mode (recommended for tasks > 2m, up to 6h; survives client disconnect)
-TASK_ID=$(tea-hc --host <alias> ask --async --agent codex --cwd /path/to/repo --timeout 30m --idempotency-key fix-auth-1 "Implement OAuth refresh and run full tests")
+# Pass --backend herdr for live Herdr-visible interactive agy tasks (tracked via OSC 7501), or --backend cli-json for headless JSON
+TASK_ID=$(tea-hc --host <alias> ask --async --agent agy --backend herdr --cwd /path/to/repo --timeout 30m --idempotency-key fix-auth-1 --json "Implement OAuth refresh and run full tests")
 tea-hc --host <alias> task status "$TASK_ID" --json
 tea-hc --host <alias> task logs "$TASK_ID" --tail 80
 tea-hc --host <alias> task wait "$TASK_ID" --timeout 30m --json   # reconnects automatically across drops
@@ -74,19 +75,21 @@ tea-hc --host <alias> task cancel "$TASK_ID" --yes --json
 tea-hc --host <alias> task ls --json                              # recent tasks (--active for in-flight only)
 tea-hc --host <alias> task prune --older-than 168h --keep 20 --yes --json
 
-# Resume a previous agent session/thread (use sessionId returned by ask / task result)
-tea-hc --host <alias> ask --async --agent codex --cwd /path/to/repo --session <sessionId> "Apply review feedback"
+# Resume a previous agent session/thread (use nativeSessionId/sessionId returned by ask / task result)
+tea-hc --host <alias> ask --async --agent codex --backend cli-json --cwd /path/to/repo --session <sessionId> "Apply review feedback"
 
 # Keep tea session alive for follow-up turns
 tea-hc --host <alias> ask --agent tea --cwd /path/to/repo --keep "Inspect internal/auth"
 tea-hc --host <alias> ask --session hc:t2 "Now add unit tests for token expiry"
 ```
+- **Explicit identities on task records**: `id` (persistent task/run ID), `backend` (`herdr` | `cli-json` | `acp`), `hcTerminalId` (Herdr terminal address when `backend=herdr`, addressable as `hc:<id>` / `hc attach <id>`), and `nativeSessionId` (agent conversation/thread ID when verified; never conflated with `hcTerminalId`).
 - **Unified task state machine**: `queued` -> `running` -> (`pending_interaction` <-> `running`) -> `succeeded` | `failed` | `canceled` | `timed_out` | `interrupted`.
-  - On daemon restart, in-flight tasks transition to `interrupted` and are **never** silently re-executed; inspect `task logs` and `sessionId` before deciding whether to resume or re-submit.
-  - Strict native parsing: exit code `0` with empty or unrecognized output (or non-success JSON `status`) is always marked `failed`, never `succeeded`.
+  - On daemon restart, in-flight tasks transition to `interrupted` (preserving `hcTerminalId`) and are **never** silently re-executed; inspect `task logs`, `hcTerminalId`, and `nativeSessionId` before deciding whether to resume or re-submit.
+  - Strict verified signaling: headless `cli-json` rejects exit 0 with empty/unrecognized output; Herdr `hc-osc7501` completes ONLY on verified OSC 7501 `done` after `working` (never silence, terminal title, stale output, `idle`, or exit 0 alone).
 - **Approvals & exit code `4`**:
   - `--agent tea` supports full interactive approvals (`approvalSupported: true`): on exit code `4` (`pending_interaction`), `teaSessionId` and `pendingRequestId` are returned and the session stays alive—report the requested action to the user and wait for explicit approval before running `tea-hc --host <alias> respond <teaSessionId> <pendingRequestId> ...`, then continue `task wait`.
-  - Non-interactive CLI/ACP adapters (`codex`, `kimi`, `agy`, `claude`, `acp:*`) report `approvalSupported: false` and NEVER auto-approve; if an adapter hits a permission gate it returns `status: "pending_interaction"` (exit `4`) with `pendingDetail` so you can escalate to the user.
+  - Herdr-backed `--agent agy --backend herdr` reports `approvalSupported: false`: on OSC 7501 `blocked` (e.g., workspace trust or tool permission), the task enters `pending_interaction` (exit `4`) with `hcTerminalId` + structured `pendingInteraction` metadata and stays alive so a human can inspect/confirm in Herdr Desktop (`hc attach <hcTerminalId>`), after which OSC 7501 `working` automatically resumes the task to `running`.
+  - Headless CLI/ACP adapters (`codex`, `kimi`, `agy --backend cli-json`, `claude`, `acp:*`) report `approvalSupported: false` and NEVER auto-approve; if an adapter hits a permission gate it returns `status: "pending_interaction"` (exit `4`) with `pendingDetail` so you can escalate to the user.
 - **Task isolation**: `role=agent` tokens can only list, view, wait on, cancel, or prune tasks they created (within `allowedRoots`); `role=readonly` can inspect tasks/logs within `allowedRoots` but cannot create, cancel, or prune.
 
 ### C. File Transfer (`cp`)

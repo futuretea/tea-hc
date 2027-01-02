@@ -260,8 +260,9 @@ type fakeTeaHost struct {
 	onPrompt func(sid string)
 }
 
-func (f *fakeTeaHost) TeaAvailable() bool       { return true }
-func (f *fakeTeaHost) SessionCwd(string) string { return "" }
+func (f *fakeTeaHost) TeaAvailable() bool             { return true }
+func (f *fakeTeaHost) SessionCwd(string) string       { return "" }
+func (f *fakeTeaHost) NativeSessionID(string) string  { return "tea-native-99" }
 func (f *fakeTeaHost) CreateAndBindTeaSession(_ context.Context, _, _, _ string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

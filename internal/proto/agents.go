@@ -2,11 +2,13 @@ package proto
 
 // AgentCapability advertises an installed or supported coding agent on the host.
 type AgentCapability struct {
-	Name             string `json:"name"`
-	Available        bool   `json:"available"`
-	Protocol         string `json:"protocol"` // "hc-bridge" | "cli-json" | "acp"
-	SupportsSession  bool   `json:"supportsSession"`
-	SupportsApproval bool   `json:"supportsApproval"`
+	Name              string   `json:"name"`
+	Available         bool     `json:"available"`
+	Protocol          string   `json:"protocol"` // "hc-bridge" | "cli-json" | "acp"
+	DefaultBackend    string   `json:"defaultBackend,omitempty"`
+	SupportedBackends []string `json:"supportedBackends,omitempty"`
+	SupportsSession   bool     `json:"supportsSession"`
+	SupportsApproval  bool     `json:"supportsApproval"`
 }
 
 // AgentAskParams invokes a non-interactive coding agent adapter on the host daemon.

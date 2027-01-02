@@ -200,3 +200,45 @@ func (d *Daemon) notifyHCTerminalBlocked(sessionID string, st *hcclient.HCStatus
 		Timestamp: time.Now().UTC(),
 	})
 }
+
+func extractSettledSummary(raw json.RawMessage) string {
+	var p struct {
+		Text  string `json:"text"`
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	s := p.Text
+	if p.Error != "" {
+		s = p.Error
+	}
+	runes := []rune(s)
+	if len(runes) > 200 {
+		s = string(runes[:200])
+	}
+	return s
+}
+
+func extractInteractionMeta(raw json.RawMessage) (string, string) {
+	var p struct {
+		Request struct {
+			RequestID string `json:"requestId"`
+			Title     string `json:"title"`
+			Kind      string `json:"kind"`
+		} `json:"request"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	title := p.Request.Title
+	if title == "" {
+		title = p.Request.Kind
+	}
+	return p.Request.RequestID, title
+}
+
+func extractInteractionClosedMeta(raw json.RawMessage) (string, string) {
+	var p struct {
+		RequestID string `json:"requestId"`
+		Reason    string `json:"reason"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return p.RequestID, p.Reason
+}

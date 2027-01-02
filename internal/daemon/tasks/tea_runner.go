@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/futuretea/tea-hc/internal/proto"
@@ -14,6 +15,7 @@ import (
 type TeaHost interface {
 	TeaAvailable() bool
 	SessionCwd(sessionID string) string
+	NativeSessionID(sessionID string) string
 	CreateAndBindTeaSession(ctx context.Context, cwd, name, ownerTokenID string) (string, error)
 	PromptTeaSession(ctx context.Context, sessionID, text string) error
 	AbortTeaSession(ctx context.Context, sessionID string) error
@@ -25,6 +27,11 @@ type teaTaskState struct {
 	taskID    string
 	sessionID string
 	doneCh    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *teaTaskState) closeDone() {
+	s.closeOnce.Do(func() { close(s.doneCh) })
 }
 
 func normalizeTeaSessionID(raw string) string {
@@ -87,10 +94,22 @@ func (m *Manager) prepareTeaSession(ctx context.Context, taskID, ownerTokenID st
 		}
 		created = true
 	}
+	nativeSID := ""
+	if m.teaHost != nil {
+		nativeSID = strings.TrimSpace(m.teaHost.NativeSessionID(sid))
+	}
+	hcTermID := strings.TrimPrefix(sid, "hc:")
+	if !strings.HasPrefix(sid, "hc:") {
+		hcTermID = ""
+	}
 	m.mu.Lock()
 	if rec := m.tasks[taskID]; rec != nil {
 		rec.Detail.SessionID = sid
 		rec.Detail.TeaSessionID = sid
+		rec.Detail.HCTerminalID = hcTermID
+		if nativeSID != "" {
+			rec.Detail.NativeSessionID = nativeSID
+		}
 		rec.Detail.Keep = req.Keep || !created
 		rec.Detail.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		_ = m.saveLocked()
@@ -248,7 +267,7 @@ func (m *Manager) OnTeaDisconnected(sessionID string) {
 		return
 	}
 	m.finishTeaFailure(st.taskID, "tea session disconnected or exited before turn settled")
-	closeDoneOnce(st.doneCh)
+	st.closeDone()
 }
 
 func (m *Manager) appendTeaToolLog(taskID string, payload json.RawMessage) {
@@ -344,7 +363,7 @@ func (m *Manager) handleTeaTurnSettled(st *teaTaskState, payload json.RawMessage
 	rec := m.tasks[st.taskID]
 	if rec == nil || proto.IsTerminalTaskStatus(rec.Detail.Status) {
 		m.mu.Unlock()
-		closeDoneOnce(st.doneCh)
+		st.closeDone()
 		return
 	}
 	applyTeaSettledDetail(&rec.Detail, reply, strings.TrimSpace(p.Error), p.Aborted, m.userCanceled[st.taskID])
@@ -353,7 +372,7 @@ func (m *Manager) handleTeaTurnSettled(st *teaTaskState, payload json.RawMessage
 	m.notifyWaitersLocked(st.taskID)
 	m.mu.Unlock()
 	m.emitUpsert(sum)
-	closeDoneOnce(st.doneCh)
+	st.closeDone()
 }
 
 func (m *Manager) resolveTeaSettledReply(sessionID string, p teaSettledPayload) string {
@@ -386,13 +405,5 @@ func applyTeaSettledDetail(d *proto.TaskDetail, reply, errText string, aborted, 
 		d.Status, d.Error = proto.TaskStatusFailed, "tea turn settled with empty reply"
 	default:
 		d.Status, d.Error = proto.TaskStatusSucceeded, ""
-	}
-}
-
-func closeDoneOnce(ch chan struct{}) {
-	select {
-	case <-ch:
-	default:
-		close(ch)
 	}
 }

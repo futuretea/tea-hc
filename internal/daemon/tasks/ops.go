@@ -172,7 +172,7 @@ func (m *Manager) Cancel(_ context.Context, taskID string, scope AccessScope) (p
 	rec.Detail.FinishedAt = now
 	rec.Detail.PendingRequestID = ""
 	rec.Detail.PendingInteraction = nil
-	rec.Detail.Error = "task canceled"
+	rec.Detail.Error = cancelErrorMessage(rec.Detail)
 	_ = m.saveLocked()
 	sum := rec.Detail.TaskSummary
 	m.notifyWaitersLocked(taskID)
@@ -183,6 +183,13 @@ func (m *Manager) Cancel(_ context.Context, taskID string, scope AccessScope) (p
 	}
 	m.emitUpsert(sum)
 	return sum, nil
+}
+
+func cancelErrorMessage(d proto.TaskDetail) string {
+	if d.Backend == proto.TaskBackendHerdr && d.Protocol == protocolHCOSC7501 && d.HCTerminalID == "" {
+		return "task canceled before Herdr confirmed terminal address; terminal identity is uncertain, inspect Herdr (hc ls) to verify no terminal was left running"
+	}
+	return "task canceled"
 }
 
 // Prune deletes terminal tasks accessible to scope older than olderThan while retaining keepRecent newest.
@@ -249,11 +256,18 @@ func (m *Manager) collectPruneCandidatesLocked(scope AccessScope) []*taskRecord 
 	return list
 }
 
-func (m *Manager) findByIdempotencyLocked(ownerTokenID, key, fp string) (proto.TaskSummary, bool, bool) {
+func (m *Manager) findByIdempotencyLocked(ownerTokenID, key, agent, backend, fp, legacyFP string) (proto.TaskSummary, bool, bool) {
 	for _, rec := range m.tasks {
-		if rec.Detail.TokenID == ownerTokenID && rec.Detail.IdempotencyKey == key {
-			return rec.Detail.TaskSummary, rec.Fingerprint == fp, true
+		if rec.Detail.TokenID != ownerTokenID || rec.Detail.IdempotencyKey != key {
+			continue
 		}
+		if rec.Fingerprint == fp {
+			return rec.Detail.TaskSummary, true, true
+		}
+		if rec.Detail.Backend == "" && backend == defaultLegacyBackendForAgent(agent) && rec.Fingerprint == legacyFP {
+			return rec.Detail.TaskSummary, true, true
+		}
+		return rec.Detail.TaskSummary, false, true
 	}
 	return proto.TaskSummary{}, false, false
 }

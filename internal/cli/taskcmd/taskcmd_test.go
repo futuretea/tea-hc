@@ -123,4 +123,23 @@ func TestCLIAskAsyncAndTaskSubcommands(t *testing.T) {
 	if code != cli.ExitOK || !strings.Contains(out, `"removed":1`) {
 		t.Fatalf("expected prune removed=1, got (%d): %s %s", code, out, errOut)
 	}
+
+	// 5. --backend requires --async, and explicit --backend cli-json works and prints backend/nativeSessionId in task status.
+	if code, _, _ = runCLI("ask", "--agent", "agy", "--backend", "herdr", "sync nope"); code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for --backend without --async, got %d", code)
+	}
+	code, out, errOut = runCLI("ask", "--agent", "agy", "--backend", "cli-json", "--async", "--json", "explicit headless")
+	if code != cli.ExitOK || !strings.Contains(out, `"backend":"cli-json"`) {
+		t.Fatalf("expected explicit --backend cli-json to succeed, got (%d): %s %s", code, out, errOut)
+	}
+	var c2 proto.TaskCreateResult
+	_ = json.Unmarshal([]byte(out), &c2)
+	code, _, errOut = runCLI("task", "wait", c2.Task.ID, "--timeout", "10s", "--json")
+	if code != cli.ExitOK {
+		t.Fatalf("wait c2 failed (%d): %s", code, errOut)
+	}
+	code, out, _ = runCLI("task", "status", c2.Task.ID)
+	if code != cli.ExitOK || !strings.Contains(out, "backend: cli-json") || !strings.Contains(out, "nativeSessionId: conv-cli") {
+		t.Fatalf("expected task status to show backend & nativeSessionId, got (%d):\n%s", code, out)
+	}
 }

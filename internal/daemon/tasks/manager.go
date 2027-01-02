@@ -44,6 +44,7 @@ type Config struct {
 	Dir       string
 	Registry  *agents.Registry
 	TeaHost   TeaHost
+	HerdrHost HerdrHost
 	OnUpsert  func(summary proto.TaskSummary)
 	OnRemoved func(taskID, tokenID, cwd string)
 }
@@ -53,6 +54,7 @@ type Manager struct {
 	store     *taskStore
 	registry  *agents.Registry
 	teaHost   TeaHost
+	herdrHost HerdrHost
 	onUpsert  func(proto.TaskSummary)
 	onRemoved func(taskID, tokenID, cwd string)
 
@@ -66,7 +68,9 @@ type Manager struct {
 	cancels      map[string]context.CancelFunc
 	userCanceled map[string]bool
 	waiters      map[string][]chan struct{}
-	teaTasks     map[string]*teaTaskState // teaSessionID -> active tea task
+	teaTasks     map[string]*teaTaskState   // teaSessionID -> active tea task
+	herdrByTask  map[string]*herdrTaskState // taskID -> active herdr task
+	herdrByAddr  map[string]*herdrTaskState // hcTerminalID -> active herdr task
 }
 
 // NewManager loads persisted tasks from cfg.Dir and marks any previously in-flight tasks interrupted.
@@ -84,6 +88,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		store:        store,
 		registry:     cfg.Registry,
 		teaHost:      cfg.TeaHost,
+		herdrHost:    cfg.HerdrHost,
 		onUpsert:     cfg.OnUpsert,
 		onRemoved:    cfg.OnRemoved,
 		ctx:          ctx,
@@ -93,6 +98,8 @@ func NewManager(cfg Config) (*Manager, error) {
 		userCanceled: make(map[string]bool),
 		waiters:      make(map[string][]chan struct{}),
 		teaTasks:     make(map[string]*teaTaskState),
+		herdrByTask:  make(map[string]*herdrTaskState),
+		herdrByAddr:  make(map[string]*herdrTaskState),
 	}
 	if recovered := m.loadAndRecoverInterrupted(loaded); recovered {
 		if err := m.saveLocked(); err != nil {
@@ -117,7 +124,11 @@ func (m *Manager) loadAndRecoverInterrupted(loaded []taskRecord) bool {
 			rec.Detail.FinishedAt = now
 			rec.Detail.PendingRequestID = ""
 			rec.Detail.PendingInteraction = nil
-			rec.Detail.Error = "daemon restarted while task was in progress; inspect logs/sessionId before retrying"
+			if rec.Detail.HCTerminalID != "" {
+				rec.Detail.Error = fmt.Sprintf("daemon restarted while task was in progress; inspect Herdr terminal hc:%s and logs before retrying", rec.Detail.HCTerminalID)
+			} else {
+				rec.Detail.Error = "daemon restarted while task was in progress; inspect logs/sessionId before retrying"
+			}
 			dirty = true
 		}
 		cp := rec
@@ -224,7 +235,8 @@ func (m *Manager) checkCreatePreconditionsLocked(ownerTokenID string, norm proto
 		return proto.TaskSummary{}, false, errors.New("daemon is shutting down")
 	}
 	if norm.IdempotencyKey != "" {
-		if existing, match, found := m.findByIdempotencyLocked(ownerTokenID, norm.IdempotencyKey, fp); found {
+		legacyFP := computeLegacyTaskFingerprint(norm)
+		if existing, match, found := m.findByIdempotencyLocked(ownerTokenID, norm.IdempotencyKey, norm.Agent, norm.Backend, fp, legacyFP); found {
 			if !match {
 				return proto.TaskSummary{}, false, fmt.Errorf("%w: idempotencyKey %q already used with different task parameters", ErrConflict, norm.IdempotencyKey)
 			}
@@ -247,25 +259,38 @@ func (m *Manager) prepareCreate(req proto.TaskCreateParams) (proto.TaskCreatePar
 	req.Model = strings.TrimSpace(req.Model)
 	req.Name = strings.TrimSpace(req.Name)
 	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	backend, err := normalizeRequestedBackend(req.Backend)
+	if err != nil {
+		return proto.TaskCreateParams{}, "", err
+	}
+	req.Backend = backend
 	if err := validateCreateFields(req); err != nil {
 		return proto.TaskCreateParams{}, "", err
 	}
 	req.TimeoutSec = normalizeTaskTimeoutSec(req.TimeoutSec)
-	agentName, protocol, err := m.resolveAgentForTask(req)
+	agentName, resolvedBackend, protocol, err := m.resolveAgentForTask(req)
 	if err != nil {
 		return proto.TaskCreateParams{}, "", err
 	}
-	req.Agent = agentName
-	if agentName == "tea" {
-		req.SessionID = normalizeTeaSessionID(req.SessionID)
-		if req.SessionID != "" && (req.Cwd != "" || req.Name != "") {
-			return proto.TaskCreateParams{}, "", fmt.Errorf("%w: sessionId cannot be combined with cwd or name for tea", ErrInvalidParams)
-		}
-		if req.SessionID != "" && req.Cwd == "" && m.teaHost != nil {
-			req.Cwd = strings.TrimSpace(m.teaHost.SessionCwd(req.SessionID))
-		}
+	req.Agent, req.Backend = agentName, resolvedBackend
+	if err := m.normalizeTeaCreateParams(&req); err != nil {
+		return proto.TaskCreateParams{}, "", err
 	}
 	return req, protocol, nil
+}
+
+func (m *Manager) normalizeTeaCreateParams(req *proto.TaskCreateParams) error {
+	if req.Agent != "tea" {
+		return nil
+	}
+	req.SessionID = normalizeTeaSessionID(req.SessionID)
+	if req.SessionID != "" && (req.Cwd != "" || req.Name != "") {
+		return fmt.Errorf("%w: sessionId cannot be combined with cwd or name for tea", ErrInvalidParams)
+	}
+	if req.SessionID != "" && req.Cwd == "" && m.teaHost != nil {
+		req.Cwd = strings.TrimSpace(m.teaHost.SessionCwd(req.SessionID))
+	}
+	return nil
 }
 
 func validateCreateFields(req proto.TaskCreateParams) error {
@@ -278,54 +303,13 @@ func validateCreateFields(req proto.TaskCreateParams) error {
 	}); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidParams, err)
 	}
+	if err := validateTaskName(req.Name); err != nil {
+		return err
+	}
 	if len(req.IdempotencyKey) > 128 || strings.ContainsAny(req.IdempotencyKey, "\x00\r\n") {
 		return fmt.Errorf("%w: invalid idempotencyKey", ErrInvalidParams)
 	}
 	return nil
-}
-
-func (m *Manager) resolveAgentForTask(req proto.TaskCreateParams) (string, string, error) {
-	raw := strings.ToLower(strings.TrimSpace(req.Agent))
-	if raw == "" || raw == "auto" {
-		return m.resolveAutoAgentForTask(req.SessionID)
-	}
-	if raw == "tea" {
-		if m.teaHost == nil || !m.teaHost.TeaAvailable() {
-			return "", "", fmt.Errorf("%w: tea is not available on host", agents.ErrAgentUnavailable)
-		}
-		return "tea", "hc-bridge", nil
-	}
-	if m.registry == nil {
-		return "", "", fmt.Errorf("%w: agent registry unavailable", agents.ErrAgentUnavailable)
-	}
-	adapter, resolved, err := m.registry.Resolve(raw)
-	if err != nil {
-		return "", "", err
-	}
-	if !adapter.Available() {
-		return "", "", fmt.Errorf("%w: %s is not installed in host PATH", agents.ErrAgentUnavailable, adapter.Name())
-	}
-	return resolved, adapter.Protocol(), nil
-}
-
-func (m *Manager) resolveAutoAgentForTask(sessionID string) (string, string, error) {
-	if sessionID != "" {
-		if strings.HasPrefix(sessionID, "hc:") || strings.HasPrefix(sessionID, "tea:") {
-			return m.resolveAgentForTask(proto.TaskCreateParams{Agent: "tea"})
-		}
-		return "", "", fmt.Errorf("%w: agent is required when resuming a non-tea sessionId", ErrInvalidParams)
-	}
-	if m.teaHost != nil && m.teaHost.TeaAvailable() {
-		return "tea", "hc-bridge", nil
-	}
-	if m.registry == nil {
-		return "", "", fmt.Errorf("%w: no coding agent available", agents.ErrAgentUnavailable)
-	}
-	adapter, resolved, err := m.registry.Resolve("auto")
-	if err != nil {
-		return "", "", err
-	}
-	return resolved, adapter.Protocol(), nil
 }
 
 func normalizeTaskTimeoutSec(raw float64) float64 {
@@ -343,7 +327,7 @@ func normalizeTaskTimeoutSec(raw float64) float64 {
 
 func computeTaskFingerprint(req proto.TaskCreateParams) string {
 	h := sha256.New()
-	fields := []string{req.Agent, req.Prompt, req.Cwd, req.SessionID, req.Model, req.Name, fmt.Sprintf("%t", req.Keep)}
+	fields := []string{req.Agent, req.Backend, req.Prompt, req.Cwd, req.SessionID, req.Model, req.Name, fmt.Sprintf("%t", req.Keep)}
 	for _, f := range fields {
 		_, _ = h.Write([]byte(f))
 		_, _ = h.Write([]byte{0})
@@ -357,17 +341,23 @@ func newTaskRecord(ownerTokenID string, req proto.TaskCreateParams, protocol, fp
 		return nil, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	nativeSID := ""
+	if req.Agent != "tea" {
+		nativeSID = req.SessionID
+	}
 	return &taskRecord{
 		Fingerprint: fp,
 		Detail: proto.TaskDetail{
 			TaskSummary: proto.TaskSummary{
 				ID:                "task-" + hex.EncodeToString(b[:]),
 				Agent:             req.Agent,
+				Backend:           req.Backend,
 				Protocol:          protocol,
 				Status:            proto.TaskStatusQueued,
 				Cwd:               req.Cwd,
 				Model:             req.Model,
 				SessionID:         req.SessionID,
+				NativeSessionID:   nativeSID,
 				ApprovalSupported: req.Agent == "tea",
 				SessionSupported:  true,
 				CancelSupported:   true,
@@ -386,6 +376,10 @@ func (m *Manager) executeTask(taskID, ownerTokenID string, req proto.TaskCreateP
 	defer m.wg.Done()
 	if req.Agent == "tea" {
 		m.runTeaTask(taskID, ownerTokenID, req)
+		return
+	}
+	if req.Backend == proto.TaskBackendHerdr {
+		m.runHerdrTask(taskID, ownerTokenID, req)
 		return
 	}
 	m.runAdapterTask(taskID, req)
