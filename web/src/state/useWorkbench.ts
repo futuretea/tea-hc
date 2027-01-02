@@ -4,6 +4,7 @@ import type {
   PendingApprovalItem,
   PublicHostProfile,
   SessionItem,
+  TaskSummary,
   TeaHcTransport,
   TranscriptPage,
 } from "../transport/types";
@@ -83,8 +84,12 @@ function useHostBootstrap(
         const status = await transport.getHostStatus(hostId);
         dispatch({ type: "set_status", status });
         if (status.state === "connected") {
-          const res = await transport.request<{ sessions?: SessionItem[] }>(hostId, "sessions.list");
+          const [res, taskRes] = await Promise.all([
+            transport.request<{ sessions?: SessionItem[] }>(hostId, "sessions.list"),
+            transport.request<{ tasks?: TaskSummary[] }>(hostId, "task.list", { all: true, limit: 30 }).catch(() => undefined),
+          ]);
           dispatch({ type: "set_sessions", hostId, sessions: res?.sessions ?? [] });
+          if (taskRes?.tasks) dispatch({ type: "set_tasks", hostId, tasks: taskRes.tasks });
         }
       } catch (err) {
         dispatch({
@@ -254,19 +259,36 @@ function derivePendingApprovals(
   return items;
 }
 
+function resolveActiveTask(tasks: TaskSummary[], activeTaskId: string) {
+  const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) : undefined;
+  return { activeTask, activeTaskId: activeTask ? activeTask.id : "" };
+}
+
+function resolveChatAndModels(
+  state: ReturnType<typeof appReducer>,
+  modelsBySession: Record<string, ModelInfo[]>,
+  hostId: string,
+  sessionId: string,
+) {
+  if (!hostId || !sessionId) return { activeChat: emptyChatState(), models: [] as ModelInfo[] };
+  const key = chatKey(hostId, sessionId);
+  return { activeChat: state.chatByKey[key] ?? emptyChatState(), models: modelsBySession[key] ?? [] };
+}
+
 function deriveActiveView(
   state: ReturnType<typeof appReducer>,
   hosts: PublicHostProfile[],
   activeHostId: string,
   activeSessionId: string,
+  activeTaskId: string,
   viewMode: "chat" | "screen",
   modelsBySession: Record<string, ModelInfo[]>,
 ) {
   const sessions = state.sessionsByHost[activeHostId] ?? [];
+  const tasks = state.tasksByHost[activeHostId] ?? [];
   const activeStatus = state.statusByHost[activeHostId];
   const host = hosts.find((h) => h.id === activeHostId);
-  const { activeSession, effectiveSessionId, effectiveViewMode } = resolveSessionView(sessions, activeSessionId, viewMode);
-  const key = activeHostId && effectiveSessionId ? chatKey(activeHostId, effectiveSessionId) : "";
+  const sessionView = resolveSessionView(sessions, activeSessionId, viewMode);
   return {
     activeHost: host,
     activeHostName: host ? host.name : "",
@@ -274,12 +296,11 @@ function deriveActiveView(
     localStatusState: state.statusByHost["local"]?.state ?? "",
     hostConnected: activeStatus?.state === "connected",
     sessions,
+    tasks,
+    ...resolveActiveTask(tasks, activeTaskId),
     pendingApprovals: derivePendingApprovals(hosts, state.sessionsByHost),
-    activeSession,
-    effectiveSessionId,
-    effectiveViewMode,
-    activeChat: key ? state.chatByKey[key] ?? emptyChatState() : emptyChatState(),
-    models: key ? modelsBySession[key] ?? [] : [],
+    ...sessionView,
+    ...resolveChatAndModels(state, modelsBySession, activeHostId, sessionView.effectiveSessionId),
   };
 }
 
@@ -301,6 +322,7 @@ export function useWorkbenchController(transport: TeaHcTransport) {
   const [hosts, setHosts] = useState<PublicHostProfile[]>([]);
   const [activeHostId, setActiveHostId] = useState("");
   const [activeSessionId, setActiveSessionId] = useState("");
+  const [activeTaskId, setActiveTaskId] = useState("");
   const [viewMode, setViewMode] = useState<"chat" | "screen">("chat");
   const [modelsBySession, setModelsBySession] = useState<Record<string, ModelInfo[]>>({});
 
@@ -308,8 +330,8 @@ export function useWorkbenchController(transport: TeaHcTransport) {
   useEnsureValidActiveHost(hosts, activeHostId, setActiveHostId, setActiveSessionId);
 
   const view = useMemo(
-    () => deriveActiveView(state, hosts, activeHostId, activeSessionId, viewMode, modelsBySession),
-    [state, hosts, activeHostId, activeSessionId, viewMode, modelsBySession],
+    () => deriveActiveView(state, hosts, activeHostId, activeSessionId, activeTaskId, viewMode, modelsBySession),
+    [state, hosts, activeHostId, activeSessionId, activeTaskId, viewMode, modelsBySession],
   );
 
   const teaBound = Boolean(view.activeSession?.teaBound);
@@ -320,12 +342,23 @@ export function useWorkbenchController(transport: TeaHcTransport) {
   const sessionActions = useSessionActions(transport, activeHostId, view.effectiveSessionId, view.activeChat.nextCursor, dispatch, setActiveSessionId, setViewMode);
 
   const selectSession = (sid: string) => {
+    setActiveTaskId("");
     setActiveSessionId(sid);
     const target = view.sessions.find((s) => s.id === sid);
     if (target) setViewMode(target.teaBound ? "chat" : "screen");
   };
 
+  const selectTask = (taskId: string) => {
+    setActiveTaskId(taskId);
+  };
+
+  const cancelTask = async (taskId: string) => {
+    if (!activeHostId) return;
+    await transport.request(activeHostId, "task.cancel", { taskId });
+  };
+
   const jumpToSession = (hostId: string, sid: string) => {
+    setActiveTaskId("");
     if (hostId !== activeHostId) {
       setActiveHostId(hostId);
       void loadHostData(hostId);
@@ -338,5 +371,5 @@ export function useWorkbenchController(transport: TeaHcTransport) {
     if (activeHostId) void loadHostData(activeHostId);
   };
 
-  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, jumpToSession, retryActiveHost, refreshHosts, ...hostActions, ...sessionActions };
+  return { hosts, activeHostId, ...view, dispatch, setViewMode, selectSession, selectTask, cancelTask, jumpToSession, retryActiveHost, refreshHosts, ...hostActions, ...sessionActions };
 }

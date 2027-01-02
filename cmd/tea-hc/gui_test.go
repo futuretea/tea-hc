@@ -300,10 +300,16 @@ func TestDesktopAPIRequestMethodAllowlistBlocksSecretRPCs(t *testing.T) {
 	api := newDesktopAPIWithPaths(filepath.Join(dir, "hosts.json"), filepath.Join(dir, "missing.json"))
 	defer api.closeAll()
 
-	for _, blocked := range []string{"token.create", "token.revoke", "host.exec", "file.get", "file.put"} {
+	for _, blocked := range []string{"token.create", "token.revoke", "host.exec", "file.get", "file.put", "task.create", "task.prune"} {
 		_, err := api.Request(context.Background(), "local", blocked, "{}")
 		if err == nil || !strings.Contains(err.Error(), "not allowed") {
 			t.Fatalf("expected allowlist rejection for %q, got %v", blocked, err)
+		}
+	}
+	for _, allowed := range []string{"task.list", "task.status", "task.logs", "task.cancel"} {
+		_, err := api.Request(context.Background(), "local", allowed, "{}")
+		if err == nil || strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("expected %q to pass WebView allowlist (and fail only on host not connected), got %v", allowed, err)
 		}
 	}
 

@@ -81,6 +81,7 @@ type HostInfo struct {
 	TeaCount        int               `json:"teaCount"`
 	TerminalCount   int               `json:"terminalCount"`
 	FinishedCount   int               `json:"finishedCount,omitempty"`
+	ActiveTasks     int               `json:"activeTasks,omitempty"`
 	ActiveClients   int               `json:"activeClients,omitempty"`
 	Version         string            `json:"version"`
 	Role            string            `json:"role,omitempty"`

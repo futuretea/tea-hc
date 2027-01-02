@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/futuretea/tea-hc/internal/cli/taskcmd"
 	"github.com/futuretea/tea-hc/internal/proto"
 )
 
@@ -40,27 +42,54 @@ func cmdList(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	if err != nil {
 		return reportRPCError(stdio.Stderr, err, tc.secrets)
 	}
-	return emitSessionList(g, raw, stdio)
+	var tasks []proto.TaskSummary
+	hasTasks := false
+	if traw, terr := tc.client.Request(rctx, "task.list", proto.TaskListParams{All: *all, Limit: 50}); terr == nil {
+		var tres proto.TaskListResult
+		if json.Unmarshal(traw, &tres) == nil {
+			tasks = tres.Tasks
+			hasTasks = true
+		}
+	}
+	return emitSessionList(g, raw, tasks, hasTasks, stdio)
 }
 
-func emitSessionList(g globalOpts, raw json.RawMessage, stdio IO) int {
+func emitSessionList(g globalOpts, raw json.RawMessage, tasks []proto.TaskSummary, hasTasks bool, stdio IO) int {
 	var res struct {
 		Sessions []proto.SessionItem `json:"sessions"`
+		Tasks    []proto.TaskSummary `json:"tasks,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stdio.Stderr, "tea-hc ls: invalid response: %v\n", err)
 		return ExitError
 	}
+	if hasTasks {
+		res.Tasks = tasks
+	}
 	if g.JSON {
 		return writeJSON(stdio.Stdout, res)
 	}
-	if len(res.Sessions) == 0 {
-		fmt.Fprintln(stdio.Stderr, "No active sessions or terminals. Create one with 'tea-hc new'.")
+	if len(res.Sessions) == 0 && len(tasks) == 0 {
+		fmt.Fprintln(stdio.Stderr, "No active sessions, terminals, or tasks. Create one with 'tea-hc new' or 'tea-hc ask --async'.")
 		return ExitOK
 	}
-	tw := tabwriter.NewWriter(stdio.Stdout, 0, 2, 2, ' ', 0)
+	if len(res.Sessions) > 0 {
+		printSessionTable(stdio.Stdout, res.Sessions)
+	}
+	if len(tasks) > 0 {
+		if len(res.Sessions) > 0 {
+			fmt.Fprintln(stdio.Stdout)
+		}
+		fmt.Fprintln(stdio.Stdout, "TASKS")
+		taskcmd.PrintTaskTable(stdio.Stdout, tasks)
+	}
+	return ExitOK
+}
+
+func printSessionTable(w io.Writer, sessions []proto.SessionItem) {
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tKIND\tSTATUS\tTEA\tPENDING\tTITLE")
-	for _, s := range res.Sessions {
+	for _, s := range sessions {
 		teaCol, st := "no", s.Status
 		if s.TeaBound {
 			teaCol = "yes"
@@ -71,7 +100,6 @@ func emitSessionList(g globalOpts, raw json.RawMessage, stdio IO) int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n", s.ID, s.Kind, st, teaCol, len(s.PendingInteractions), s.Title)
 	}
 	_ = tw.Flush()
-	return ExitOK
 }
 
 func cmdNew(ctx context.Context, g globalOpts, args []string, stdio IO) int {
@@ -180,40 +208,6 @@ func cmdKill(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 		return reportRPCError(stdio.Stderr, err, tc.secrets)
 	}
 	return emitKillResult(g, id, *rmAfter, raw, stdio)
-}
-
-func cmdAbort(ctx context.Context, g globalOpts, args []string, stdio IO) int {
-	if hasHelpFlag(args) {
-		fmt.Fprint(stdio.Stdout, subcommandHelp["abort"])
-		return ExitOK
-	}
-	fs := newSubFlagSet("abort", &g, stdio.Stderr)
-	pos, err := parseFlexFlags(fs, args)
-	if err != nil || len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
-		if err == nil {
-			fmt.Fprintln(stdio.Stderr, "tea-hc abort: single session ID required")
-		}
-		return ExitUsage
-	}
-	id := normalizeSessionID(pos[0])
-	tc, code := connectTarget(ctx, stdio, g)
-	if code != ExitOK {
-		return code
-	}
-	defer tc.client.Close()
-
-	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
-	defer cancel()
-	raw, err := tc.client.Request(rctx, "session.abort", proto.SessionIDParams{SessionID: id})
-	if err != nil {
-		return reportRPCError(stdio.Stderr, err, tc.secrets)
-	}
-	if g.JSON {
-		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
-		return ExitOK
-	}
-	fmt.Fprintf(stdio.Stdout, "aborted %s\n", id)
-	return ExitOK
 }
 
 type respondOpts struct {
@@ -340,11 +334,8 @@ func parseRespondArgs(g *globalOpts, args []string, stdio IO) (respondOpts, int)
 		fmt.Fprintln(stdio.Stderr, "tea-hc respond: usage: tea-hc respond <sessionId> <requestId> (--approve --allow-approve [--option <label>] | --deny | --revise <text> | --cancel)")
 		return respondOpts{}, ExitUsage
 	}
-	o.sessionID = normalizeSessionID(pos[0])
-	o.requestID = strings.TrimSpace(pos[1])
-	o.option = strings.TrimSpace(o.option)
-	o.revise = strings.TrimSpace(o.revise)
-	o.rawJSON = strings.TrimSpace(o.rawJSON)
+	o.sessionID, o.requestID = normalizeSessionID(pos[0]), strings.TrimSpace(pos[1])
+	o.option, o.revise, o.rawJSON = strings.TrimSpace(o.option), strings.TrimSpace(o.revise), strings.TrimSpace(o.rawJSON)
 	if countSet(o.approve, o.deny, o.revise != "", o.cancelAct, o.rawJSON != "") != 1 {
 		fmt.Fprintln(stdio.Stderr, "tea-hc respond: specify exactly one of --approve, --deny, --revise, --cancel, or --response-json")
 		return respondOpts{}, ExitUsage

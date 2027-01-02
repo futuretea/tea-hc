@@ -22,8 +22,20 @@ const (
 	maxErrorBytes      = 4 * 1024
 	maxArgvPromptBytes = 96 * 1024
 	maxAdapterTimeout  = 295
+	MaxTaskTimeoutSec  = 21600 // 6 hours for persistent async tasks
 	cmdWaitDelay       = 3 * time.Second
 )
+
+// RunOptions customizes execution for long-running async tasks.
+type RunOptions struct {
+	MaxTimeoutSec int
+	OnOutput      func(stream string, chunk []byte)
+}
+
+// StreamingAdapter is implemented by adapters that support custom timeout caps and live output callbacks.
+type StreamingAdapter interface {
+	RunWithOptions(ctx context.Context, req proto.AgentAskParams, opts RunOptions) (proto.AgentAskResult, error)
+}
 
 var (
 	ErrUnknownAgent     = errors.New("unknown agent")
@@ -149,6 +161,11 @@ func (r *Registry) resolveFirstNonTea() (Adapter, string, error) {
 
 // Run validates req, resolves the adapter, checks availability, and executes the turn.
 func (r *Registry) Run(ctx context.Context, req proto.AgentAskParams) (proto.AgentAskResult, error) {
+	return r.RunWithOptions(ctx, req, RunOptions{MaxTimeoutSec: maxAdapterTimeout})
+}
+
+// RunWithOptions validates req, resolves the adapter, and executes with optional streaming output and timeout cap.
+func (r *Registry) RunWithOptions(ctx context.Context, req proto.AgentAskParams, opts RunOptions) (proto.AgentAskResult, error) {
 	if err := ValidateRequest(req); err != nil {
 		return proto.AgentAskResult{}, err
 	}
@@ -160,7 +177,18 @@ func (r *Registry) Run(ctx context.Context, req proto.AgentAskParams) (proto.Age
 		return proto.AgentAskResult{}, fmt.Errorf("%w: %s is not installed in host PATH", ErrAgentUnavailable, adapter.Name())
 	}
 	req.Agent = resolvedName
-	res, err := adapter.Run(ctx, req)
+	if opts.MaxTimeoutSec <= 0 {
+		opts.MaxTimeoutSec = maxAdapterTimeout
+	}
+	if opts.MaxTimeoutSec > MaxTaskTimeoutSec {
+		opts.MaxTimeoutSec = MaxTaskTimeoutSec
+	}
+	var res proto.AgentAskResult
+	if sa, ok := adapter.(StreamingAdapter); ok {
+		res, err = sa.RunWithOptions(ctx, req, opts)
+	} else {
+		res, err = adapter.Run(ctx, req)
+	}
 	if err != nil {
 		return proto.AgentAskResult{}, err
 	}
@@ -181,12 +209,15 @@ func truncateUTF8Prefix(s string, maxBytes int, suffix string) string {
 	return s[:cut] + suffix
 }
 
-func clampTimeoutSeconds(raw float64) int {
+func clampTimeoutSeconds(raw float64, maxSec int) int {
+	if maxSec <= 0 {
+		maxSec = maxAdapterTimeout
+	}
 	if raw <= 0 || math.IsNaN(raw) || math.IsInf(raw, 0) {
 		return 0
 	}
-	if raw >= maxAdapterTimeout {
-		return maxAdapterTimeout
+	if raw >= float64(maxSec) {
+		return maxSec
 	}
 	sec := int(math.Ceil(raw))
 	if sec < 1 {
@@ -247,6 +278,23 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type callbackWriter struct {
+	mu     *sync.Mutex
+	stream string
+	cb     func(stream string, chunk []byte)
+}
+
+func (w callbackWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && w.cb != nil {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		w.mu.Lock()
+		w.cb(w.stream, cp)
+		w.mu.Unlock()
+	}
+	return len(p), nil
+}
+
 type cmdOutput struct {
 	stdout   string
 	stderr   string
@@ -254,7 +302,7 @@ type cmdOutput struct {
 	err      error
 }
 
-func runBoundedCommand(ctx context.Context, bin string, argv []string, cwd, stdinText string) cmdOutput {
+func runBoundedCommand(ctx context.Context, bin string, argv []string, cwd, stdinText string, onOutput func(string, []byte)) cmdOutput {
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	configureProcGroup(cmd)
 	cmd.Cancel = func() error {
@@ -272,8 +320,14 @@ func runBoundedCommand(ctx context.Context, bin string, argv []string, cwd, stdi
 	}
 	outBuf := &boundedBuffer{limit: maxCapturedBytes}
 	errBuf := &boundedBuffer{limit: maxCapturedBytes}
-	cmd.Stdout = outBuf
-	cmd.Stderr = errBuf
+	if onOutput != nil {
+		var cbMu sync.Mutex
+		cmd.Stdout = io.MultiWriter(outBuf, callbackWriter{mu: &cbMu, stream: "stdout", cb: onOutput})
+		cmd.Stderr = io.MultiWriter(errBuf, callbackWriter{mu: &cbMu, stream: "stderr", cb: onOutput})
+	} else {
+		cmd.Stdout = outBuf
+		cmd.Stderr = errBuf
+	}
 
 	waitErr := cmd.Run()
 	if ctx.Err() != nil {
@@ -310,11 +364,18 @@ func finalizeOutcome(agent, protocol string, out cmdOutput, parsed proto.AgentAs
 		return finalizeErrorOutcome(parsed, out)
 	}
 	if parsed.Status == "" {
-		if parsed.Error != "" && parsed.Reply == "" {
+		if parsed.Error != "" {
 			parsed.Status = "error"
+		} else if strings.TrimSpace(parsed.Reply) == "" {
+			parsed.Status = "error"
+			parsed.Error = firstLineOrFallback(strings.TrimSpace(out.stderr), "agent exited 0 with empty or unrecognized output")
 		} else {
 			parsed.Status = "settled"
 		}
+	}
+	if parsed.Status == "settled" && strings.TrimSpace(parsed.Reply) == "" {
+		parsed.Status = "error"
+		parsed.Error = firstLineOrFallback(strings.TrimSpace(out.stderr), "agent reported success with empty reply")
 	}
 	return parsed
 }

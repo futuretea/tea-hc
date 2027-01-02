@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/futuretea/tea-hc/internal/cli/taskcmd"
+	"github.com/futuretea/tea-hc/internal/hostclient"
 	"github.com/futuretea/tea-hc/internal/proto"
 )
 
@@ -268,4 +271,61 @@ func emitAdapterAskPlain(res proto.AgentAskResult, stdio IO) {
 	if res.SessionID != "" {
 		fmt.Fprintf(stdio.Stderr, "session: %s (agent=%s)\n", res.SessionID, res.Agent)
 	}
+}
+
+func runAsyncAskFlow(ctx context.Context, tc *targetConn, g globalOpts, opts askOpts, stdio IO) int {
+	params := proto.TaskCreateParams{
+		Agent:          opts.agent,
+		Prompt:         opts.prompt,
+		Cwd:            opts.cwd,
+		SessionID:      opts.sessionID,
+		Model:          opts.model,
+		Name:           opts.name,
+		Keep:           opts.keep,
+		IdempotencyKey: opts.idempotencyKey,
+	}
+	if g.Timeout > 0 {
+		params.TimeoutSec = g.Timeout.Seconds()
+	}
+	rctx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+	defer cancel()
+	raw, err := tc.client.Request(rctx, "task.create", params)
+	if err != nil {
+		return reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	var res proto.TaskCreateResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		fmt.Fprintf(stdio.Stderr, "tea-hc ask: invalid task.create response: %v\n", err)
+		return ExitError
+	}
+	if g.JSON {
+		return writeJSON(stdio.Stdout, res)
+	}
+	fmt.Fprintln(stdio.Stdout, res.Task.ID)
+	fmt.Fprintf(stdio.Stderr, "task: %s (agent=%s, status=%s, timeout=%.0fs)\n", res.Task.ID, res.Task.Agent, res.Task.Status, res.Task.TimeoutSec)
+	return ExitOK
+}
+
+func cmdTask(ctx context.Context, g globalOpts, args []string, stdio IO) int {
+	return taskcmd.Run(ctx, args, taskcmd.Deps{
+		Stdout:  stdio.Stdout,
+		Stderr:  stdio.Stderr,
+		IsJSON:  func() bool { return g.JSON },
+		Timeout: func() time.Duration { return g.Timeout },
+		BindGlobals: func(fs *flag.FlagSet) {
+			fs.StringVar(&g.Host, "host", g.Host, "target saved host ID or name")
+			fs.StringVar(&g.URI, "uri", g.URI, "ephemeral pairing URI")
+			fs.BoolVar(&g.URIStdin, "uri-stdin", g.URIStdin, "read pairing URI from stdin")
+			fs.BoolVar(&g.JSON, "json", g.JSON, "emit JSON output")
+			fs.Var(&positiveDurationValue{target: &g.Timeout}, "timeout", "RPC/wait timeout (e.g. 30s, 30m)")
+		},
+		Connect: func(cctx context.Context) (*hostclient.Client, []string, int) {
+			tc, code := connectTarget(cctx, stdio, g)
+			if code != ExitOK {
+				return nil, nil, code
+			}
+			return tc.client, tc.secrets, ExitOK
+		},
+		ReportRPCError: reportRPCError,
+	})
 }

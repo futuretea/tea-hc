@@ -13,6 +13,7 @@ import (
 
 	"github.com/futuretea/tea-hc/internal/cli/mcp"
 	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/agents"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/hostclient"
 )
@@ -166,5 +167,66 @@ func TestMCPStdioServerLifecycleAndTools(t *testing.T) {
 	}
 	if !strings.Contains(regLines[2], `\"ended\":true`) || !strings.Contains(regLines[2], `"isError":false`) {
 		t.Fatalf("expected clamped terminal_wait to succeed, got %s", regLines[2])
+	}
+}
+
+func TestMCPAsyncTaskTools(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "thc-mcptask-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\nprintf '{\"conversation_id\":\"mc1\",\"status\":\"SUCCESS\",\"response\":\"mcp async done\"}\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      mcpFakeHC{},
+		AgentRegistry:  agents.DefaultRegistry("nonexistent-tea"),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask","arguments":{"agent":"agy","prompt":"do async","async":true,"timeoutSec":1800,"idempotencyKey":"m1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_list","arguments":{"all":true}}}`,
+	}, "\n") + "\n"
+
+	var stdout, stderr bytes.Buffer
+	srv := mcp.NewServer(hostclient.HostProfile{
+		ID:          "local",
+		LocalURL:    d.LocalURL(),
+		ConnectCode: d.StateSnapshot().ConnectCode,
+		IsLocal:     true,
+	}, "0.4.0", strings.NewReader(input), &stdout, &stderr)
+	if err := srv.Run(ctx); err != nil {
+		t.Fatalf("mcp.Run: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(lines), stdout.String())
+	}
+	if !strings.Contains(lines[0], `"task_wait"`) || !strings.Contains(lines[0], `"task_cancel"`) {
+		t.Fatalf("expected task_* tools in tools/list: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `task-`) || !strings.Contains(lines[1], `"isError":false`) {
+		t.Fatalf("expected async ask to return taskId: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `task-`) {
+		t.Fatalf("expected task_list to include created task: %s", lines[2])
 	}
 }

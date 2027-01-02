@@ -18,14 +18,16 @@ const (
 )
 
 type askOpts struct {
-	agent     string
-	model     string
-	cwd       string
-	sessionID string
-	name      string
-	keep      bool
-	stdin     bool
-	prompt    string
+	agent          string
+	model          string
+	cwd            string
+	sessionID      string
+	name           string
+	keep           bool
+	async          bool
+	idempotencyKey string
+	stdin          bool
+	prompt         string
 }
 
 func cmdAsk(ctx context.Context, g globalOpts, args []string, stdio IO) int {
@@ -43,6 +45,9 @@ func cmdAsk(ctx context.Context, g globalOpts, args []string, stdio IO) int {
 	}
 	defer tc.client.Close()
 
+	if opts.async {
+		return runAsyncAskFlow(ctx, tc, g, opts, stdio)
+	}
 	agentName, code := resolveAskAgent(ctx, tc, g, opts, stdio)
 	if code != ExitOK {
 		return code
@@ -68,6 +73,8 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	fs.StringVar(&o.sessionID, "session", "", "reuse an existing agent session/thread ID")
 	fs.StringVar(&o.name, "name", "", "optional terminal name (for new tea session)")
 	fs.BoolVar(&o.keep, "keep", false, "keep newly created tea session alive after turn settles")
+	fs.BoolVar(&o.async, "async", false, "submit as a persistent background task and return taskId immediately")
+	fs.StringVar(&o.idempotencyKey, "idempotency-key", "", "deduplicate retries of the same async task submission")
 	fs.BoolVar(&o.stdin, "stdin", false, "read prompt text from stdin")
 	pos, err := parseFlexFlags(fs, args)
 	if err != nil {
@@ -78,6 +85,11 @@ func parseAskArgs(g *globalOpts, args []string, stdio IO) (askOpts, int) {
 	o.cwd = strings.TrimSpace(o.cwd)
 	o.sessionID = strings.TrimSpace(o.sessionID)
 	o.name = strings.TrimSpace(o.name)
+	o.idempotencyKey = strings.TrimSpace(o.idempotencyKey)
+	if o.idempotencyKey != "" && !o.async {
+		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --idempotency-key requires --async")
+		return askOpts{}, ExitUsage
+	}
 	if o.agent == "tea" && o.sessionID != "" && (o.cwd != "" || o.name != "") {
 		fmt.Fprintln(stdio.Stderr, "tea-hc ask: --session cannot be combined with --cwd or --name")
 		return askOpts{}, ExitUsage

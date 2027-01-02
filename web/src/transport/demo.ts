@@ -6,6 +6,7 @@ import type {
   ModelInfo,
   PublicHostProfile,
   SessionItem,
+  TaskDetail,
   TeaHcTransport,
   TranscriptEntry,
   TranscriptPage,
@@ -21,6 +22,7 @@ interface DemoState {
   hosts: PublicHostProfile[];
   statuses: Record<string, HostStatus>;
   sessionsByHost: Record<string, SessionItem[]>;
+  tasksByHost: Record<string, TaskDetail[]>;
   historyBySession: Record<string, TranscriptEntry[]>;
   emit: (hostId: string, event: string, data: unknown) => void;
 }
@@ -79,6 +81,31 @@ function createInitialSessions(): Record<string, SessionItem[]> {
   };
 }
 
+function createInitialDemoTasks(): Record<string, TaskDetail[]> {
+  return {
+    "local-dev": [
+      {
+        id: "task-a1b2c3d4e5f6",
+        agent: "codex",
+        protocol: "cli-json",
+        status: "succeeded",
+        cwd: "/workspace/tea-hc",
+        sessionId: "th-demo-1",
+        approvalSupported: false,
+        sessionSupported: true,
+        cancelSupported: true,
+        timeoutSec: 1800,
+        createdAt: "2027-01-02T08:00:00Z",
+        updatedAt: "2027-01-02T08:05:12Z",
+        finishedAt: "2027-01-02T08:05:12Z",
+        logBytes: 128,
+        reply: "Verified async task store persistence and strict parser checks.",
+      },
+    ],
+    "remote-offline": [],
+  };
+}
+
 function createInitialDemoState(emit: DemoState["emit"]): DemoState {
   return {
     emit,
@@ -97,6 +124,7 @@ function createInitialDemoState(emit: DemoState["emit"]): DemoState {
       },
     },
     sessionsByHost: createInitialSessions(),
+    tasksByHost: createInitialDemoTasks(),
     historyBySession: {
       "hc:t7": [
         {
@@ -147,6 +175,17 @@ type DemoMethodHandler = (state: DemoState, hostId: string, p: Record<string, un
 
 const DEMO_HANDLERS: Record<string, DemoMethodHandler> = {
   "sessions.list": (st, hostId) => ({ sessions: st.sessionsByHost[hostId] ?? [] }),
+  "task.list": (st, hostId) => ({ tasks: st.tasksByHost[hostId] ?? [] }),
+  "task.status": (st, hostId, p) => (st.tasksByHost[hostId] ?? []).find((t) => t.id === p.taskId) ?? {},
+  "task.logs": (_st, _hostId, p) => ({ taskId: String(p.taskId ?? ""), content: "[stderr] running checks...\ncompleted cleanly\n", offset: 0, nextOffset: 44, size: 44, eof: true }),
+  "task.cancel": (st, hostId, p) => {
+    const task = (st.tasksByHost[hostId] ?? []).find((t) => t.id === p.taskId);
+    if (task) {
+      task.status = "canceled";
+      st.emit(hostId, "task.upsert", { ...task });
+    }
+    return { ok: true, task };
+  },
   "session.models": () => ({ models: DEMO_MODELS }),
   "session.abort": () => ({ ok: true }),
   "session.history": (st, _hostId, p) => {

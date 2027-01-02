@@ -3,6 +3,7 @@ import { ChatView } from "./components/ChatView";
 import { HostControlModal } from "./components/HostControlModal";
 import { InboxSidebar } from "./components/InboxSidebar";
 import { PairHostModal } from "./components/PairHostModal";
+import { TaskDetailView } from "./components/TaskDetailView";
 import { TerminalView } from "./components/TerminalView";
 import { ConnectionBanner, EmptyWorkspace, WorkspaceHeader } from "./components/WorkspaceChrome";
 import type { AppAction, SessionChatState } from "./state/reducer";
@@ -116,24 +117,35 @@ function WorkbenchMainPanel({
         onChangeViewMode={wb.setViewMode}
         onKillSession={wb.killSession}
       />
-      <ActiveSessionPane
-        transport={transport}
-        hostId={wb.activeHostId}
-        activeHost={wb.activeHost}
-        activeStatus={wb.activeStatus}
-        hostConnected={wb.hostConnected}
-        session={wb.activeSession}
-        chat={wb.activeChat}
-        models={wb.models}
-        viewMode={wb.effectiveViewMode}
-        theme={theme}
-        dispatch={wb.dispatch}
-        onCreateSession={(kind) => wb.createSession(kind)}
-        onRetryHost={wb.retryActiveHost}
-        onOpenPairModal={onOpenPairModal}
-        onOpenHostControl={onOpenHostControl}
-        onLoadMore={wb.loadMore}
-      />
+      {wb.activeTask ? (
+        <TaskDetailView
+          transport={transport}
+          hostId={wb.activeHostId}
+          task={wb.activeTask}
+          hostConnected={wb.hostConnected}
+          onCancelTask={wb.cancelTask}
+          onOpenTeaSession={(sid) => wb.selectSession(sid)}
+        />
+      ) : (
+        <ActiveSessionPane
+          transport={transport}
+          hostId={wb.activeHostId}
+          activeHost={wb.activeHost}
+          activeStatus={wb.activeStatus}
+          hostConnected={wb.hostConnected}
+          session={wb.activeSession}
+          chat={wb.activeChat}
+          models={wb.models}
+          viewMode={wb.effectiveViewMode}
+          theme={theme}
+          dispatch={wb.dispatch}
+          onCreateSession={(kind) => wb.createSession(kind)}
+          onRetryHost={wb.retryActiveHost}
+          onOpenPairModal={onOpenPairModal}
+          onOpenHostControl={onOpenHostControl}
+          onLoadMore={wb.loadMore}
+        />
+      )}
     </main>
   );
 }
@@ -188,8 +200,10 @@ export function App({ transport: injectedTransport }: AppProps) {
         activeHostId={wb.activeHostId}
         status={wb.activeStatus}
         sessions={wb.sessions}
+        tasks={wb.tasks}
         pendingApprovals={wb.pendingApprovals}
         activeSessionId={wb.effectiveSessionId}
+        activeTaskId={wb.activeTaskId}
         defaultCwd={wb.activeSession?.cwd ?? ""}
         open={sidebarOpen}
         hostConnected={wb.hostConnected}
@@ -201,6 +215,7 @@ export function App({ transport: injectedTransport }: AppProps) {
         onOpenPairModal={() => setPairOpen(true)}
         onRemoveHost={wb.removeHost}
         onSelectSession={(sid) => { wb.selectSession(sid); setSidebarOpen(false); }}
+        onSelectTask={(tid) => { wb.selectTask(tid); setSidebarOpen(false); }}
         onCreateSession={wb.createSession}
         onKillSession={wb.killSession}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}

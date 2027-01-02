@@ -19,20 +19,25 @@ func normalizeMCPSessionID(raw string) string {
 }
 
 type mcpAskArgs struct {
-	Prompt     string  `json:"prompt"`
-	Agent      string  `json:"agent"`
-	Model      string  `json:"model"`
-	Cwd        string  `json:"cwd"`
-	SessionID  string  `json:"sessionId"`
-	Name       string  `json:"name"`
-	Keep       bool    `json:"keep"`
-	TimeoutSec float64 `json:"timeoutSec"`
+	Prompt         string  `json:"prompt"`
+	Agent          string  `json:"agent"`
+	Model          string  `json:"model"`
+	Cwd            string  `json:"cwd"`
+	SessionID      string  `json:"sessionId"`
+	Name           string  `json:"name"`
+	Keep           bool    `json:"keep"`
+	Async          bool    `json:"async"`
+	IdempotencyKey string  `json:"idempotencyKey"`
+	TimeoutSec     float64 `json:"timeoutSec"`
 }
 
 func (s *Server) toolAsk(ctx context.Context, args json.RawMessage) (string, bool) {
 	var p mcpAskArgs
 	if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.Prompt) == "" {
 		return "prompt required", true
+	}
+	if p.Async {
+		return s.toolAsyncAsk(ctx, p)
 	}
 	agentName := strings.ToLower(strings.TrimSpace(p.Agent))
 	if agentName == "" {

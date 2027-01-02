@@ -46,8 +46,8 @@ func toolDefinitions() []toolSpec {
 		{Name: "exec", Description: "Run a one-shot command on the remote host via hc machine.exec.", InputSchema: objSchema(map[string]any{
 			"argv": strArr("Command argv"), "line": strProp("Shell command line"), "cwd": strProp("Working directory"), "timeoutSec": numProp("Timeout in seconds"),
 		})},
-		{Name: "ask", Description: "Delegate a coding task to a remote agent (default auto; supports auto, tea, codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw).", InputSchema: objSchema(map[string]any{
-			"prompt": strProp("Task prompt for remote agent"), "agent": strProp("Target agent: auto (default), tea, codex, kimi, agy, claude, or acp:<name>"), "model": strProp("Optional model ID override for CLI/ACP adapters"), "cwd": strProp("Working directory"), "sessionId": strProp("Optional existing session/thread ID to reuse"), "name": strProp("Optional tea session name"), "keep": boolProp("Keep newly created tea session alive after reply"), "timeoutSec": numProp("Wait timeout seconds (1..300)"),
+		{Name: "ask", Description: "Delegate a coding task to a remote agent (default auto; set async=true for persistent long-running tasks up to 6h).", InputSchema: objSchema(map[string]any{
+			"prompt": strProp("Task prompt for remote agent"), "agent": strProp("Target agent: auto (default), tea, codex, kimi, agy, claude, or acp:<name>"), "model": strProp("Optional model ID override for CLI/ACP adapters"), "cwd": strProp("Working directory"), "sessionId": strProp("Optional existing session/thread ID to reuse"), "name": strProp("Optional tea session name"), "keep": boolProp("Keep newly created tea session alive after reply"), "async": boolProp("Submit as a persistent async task and return taskId immediately"), "idempotencyKey": strProp("Optional idempotency key for async submission"), "timeoutSec": numProp("Timeout seconds (1..300 sync, 1..21600 when async=true, default 1800 async)"),
 		}, "prompt")},
 		{Name: "terminal_new", Description: "Start a persistent herdr terminal or tea session.", InputSchema: objSchema(map[string]any{
 			"kind": strProp("shell or tea"), "cwd": strProp("Working directory"), "name": strProp("Optional name"), "argv": strArr("Command argv"), "line": strProp("Shell line"),
@@ -88,6 +88,36 @@ func toolDefinitions() []toolSpec {
 	}
 }
 
+func allToolDefinitions() []toolSpec {
+	return append(toolDefinitions(), taskToolDefinitions()...)
+}
+
+func taskToolDefinitions() []toolSpec {
+	return []toolSpec{
+		{Name: "task_list", Description: "List persistent async coding-agent tasks on the remote host.", InputSchema: objSchema(map[string]any{
+			"all": boolProp("Include terminal tasks (default active only)"), "status": strProp("Optional status filter"), "agent": strProp("Optional agent filter"), "limit": intProp("Maximum tasks to return"),
+		})},
+		{Name: "task_status", Description: "Inspect metadata and status of a persistent async task.", InputSchema: objSchema(map[string]any{
+			"taskId": strProp("Task ID (e.g. task-...)"),
+		}, "taskId")},
+		{Name: "task_logs", Description: "Read scrubbed incremental or trailing logs of a persistent async task.", InputSchema: objSchema(map[string]any{
+			"taskId": strProp("Task ID"), "offset": intProp("Byte offset"), "limit": intProp("Max bytes"), "tailLines": intProp("Trailing lines to read"),
+		}, "taskId")},
+		{Name: "task_wait", Description: "Wait up to timeoutSec (1..300) for an async task to reach terminal or pending_interaction state.", InputSchema: objSchema(map[string]any{
+			"taskId": strProp("Task ID"), "timeoutSec": numProp("Wait chunk timeout in seconds (default 60, max 300)"),
+		}, "taskId")},
+		{Name: "task_result", Description: "Fetch the final result, reply, error, and sessionId of a persistent async task.", InputSchema: objSchema(map[string]any{
+			"taskId": strProp("Task ID"),
+		}, "taskId")},
+		{Name: "task_cancel", Description: "Cancel an active persistent async task.", InputSchema: objSchema(map[string]any{
+			"taskId": strProp("Task ID"),
+		}, "taskId")},
+		{Name: "task_prune", Description: "Prune old terminal async tasks and their persisted log files.", InputSchema: objSchema(map[string]any{
+			"olderThanSec": intProp("Only delete tasks older than N seconds"), "keepRecent": intProp("Retain at least N newest terminal tasks"),
+		})},
+	}
+}
+
 type toolHandler func(ctx context.Context, args json.RawMessage) (string, bool)
 
 func clampMCPTimeoutSec(requested, fallback float64) float64 {
@@ -110,6 +140,13 @@ func (s *Server) toolHandlers() map[string]toolHandler {
 		"sessions_list":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "sessions.list", a, t) },
 		"exec":               s.toolExec,
 		"ask":                s.toolAsk,
+		"task_list":          func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.list", a, t) },
+		"task_status":        func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.status", a, t) },
+		"task_logs":          func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.logs", a, t) },
+		"task_wait":          s.toolTaskWait,
+		"task_result":        func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.result", a, t) },
+		"task_cancel":        func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.cancel", a, t) },
+		"task_prune":         func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "task.prune", a, t) },
 		"terminal_new":       func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "session.create", a, t) },
 		"terminal_read":      func(ctx context.Context, a json.RawMessage) (string, bool) { return s.forwardRaw(ctx, "terminal.read", a, t) },
 		"terminal_send":      s.toolTerminalSend,

@@ -178,8 +178,61 @@ export interface LocalHostInfo {
   hcConnected: boolean;
   teaCount: number;
   terminalCount: number;
+  activeTasks?: number;
   activeClients?: number;
   version: string;
+}
+
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "pending_interaction"
+  | "succeeded"
+  | "failed"
+  | "canceled"
+  | "timed_out"
+  | "interrupted";
+
+export interface TaskSummary {
+  id: string;
+  agent: string;
+  protocol?: string;
+  status: TaskStatus;
+  cwd?: string;
+  model?: string;
+  sessionId?: string;
+  teaSessionId?: string;
+  pendingRequestId?: string;
+  pendingDetail?: string;
+  approvalSupported: boolean;
+  sessionSupported: boolean;
+  cancelSupported: boolean;
+  keep?: boolean;
+  timeoutSec: number;
+  exitCode?: number;
+  error?: string;
+  tokenId?: string;
+  idempotencyKey?: string;
+  createdAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  finishedAt?: string;
+  logBytes: number;
+}
+
+export interface TaskDetail extends TaskSummary {
+  reply?: string;
+  pendingInteraction?: unknown;
+}
+
+export interface TaskLogsResult {
+  taskId: string;
+  content: string;
+  offset: number;
+  nextOffset: number;
+  size: number;
+  eof: boolean;
+  truncated?: boolean;
 }
 
 export interface LocalHostServiceSnapshot {

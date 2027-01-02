@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/futuretea/tea-hc/internal/daemon"
+	"github.com/futuretea/tea-hc/internal/daemon/agents"
+	"github.com/futuretea/tea-hc/internal/daemon/audit"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/hostclient"
 	"github.com/futuretea/tea-hc/internal/proto"
@@ -190,5 +193,167 @@ func TestDaemonTerminalRPCsTruncationDisableExecAndClientCancel(t *testing.T) {
 	var rpcErr *hostclient.RPCError
 	if !errors.As(err, &rpcErr) || rpcErr.Code != "disabled" {
 		t.Fatalf("expected RPCError disabled, got %v", err)
+	}
+}
+
+func TestDaemonAsyncTaskRPCsPolicyAndIsolation(t *testing.T) {
+	dir := shortTempDir(t)
+	binDir := filepath.Join(dir, "bin")
+	workDir := filepath.Join(dir, "work")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+	agyBin := filepath.Join(binDir, "agy")
+	script := "#!/bin/sh\nset -eu\nsleep 0.25\necho \"progress step\" >&2\nprintf '{\"conversation_id\":\"conv-e2e\",\"status\":\"SUCCESS\",\"response\":\"async ok\"}\\n'\n"
+	if err := os.WriteFile(agyBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	al, err := audit.NewFileLogger(auditPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+	d, err := daemon.New(daemon.Options{
+		StatePath:      filepath.Join(dir, "daemon.json"),
+		BridgeSockPath: filepath.Join(dir, "bridge.sock"),
+		HCBackend:      &fakeHCBackend{},
+		AgentRegistry:  agents.DefaultRegistry("nonexistent-tea"),
+		AuditLogger:    al,
+		AuditLogPath:   auditPath,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	dial := func(code string, isPrimary bool) *hostclient.Client {
+		t.Helper()
+		prof := hostclient.HostProfile{
+			ID:          "t",
+			ConnectCode: code,
+			IsLocal:     isPrimary,
+		}
+		if isPrimary {
+			prof.LocalURL = d.LocalURL()
+		} else {
+			prof.LANURL = d.LocalURL()
+		}
+		c, _, err := hostclient.DialOneShot(ctx, prof, hostclient.ClientOptions{})
+		if err != nil {
+			t.Fatalf("DialOneShot: %v", err)
+		}
+		return c
+	}
+
+	admin := dial(d.StateSnapshot().ConnectCode, true)
+	defer admin.Close()
+
+	mintToken := func(label, role string) string {
+		t.Helper()
+		raw, err := admin.Request(ctx, "token.create", proto.TokenCreateParams{
+			Label:        label,
+			Role:         role,
+			AllowedRoots: []string{workDir},
+		})
+		if err != nil {
+			t.Fatalf("token.create %s: %v", label, err)
+		}
+		var res proto.TokenCreateResult
+		_ = json.Unmarshal(raw, &res)
+		for _, tok := range d.StateSnapshot().Tokens {
+			if tok.ID == res.Token.ID {
+				return tok.ConnectCode
+			}
+		}
+		t.Fatalf("token %s missing from state", res.Token.ID)
+		return ""
+	}
+
+	codeA := mintToken("agent-a", daemon.RoleAgent)
+	codeB := mintToken("agent-b", daemon.RoleAgent)
+	codeRO := mintToken("ro", daemon.RoleReadOnly)
+
+	// 1. Agent A submits async task with secret-like prompt, then disconnects immediately!
+	clientA1 := dial(codeA, false)
+	rawCreate, err := clientA1.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent:          "agy",
+		Prompt:         "SUPER_SECRET_PROMPT_NEVER_AUDIT",
+		Cwd:            workDir,
+		TimeoutSec:     900,
+		IdempotencyKey: "job-1",
+	})
+	if err != nil {
+		t.Fatalf("task.create: %v", err)
+	}
+	var created proto.TaskCreateResult
+	_ = json.Unmarshal(rawCreate, &created)
+	_ = clientA1.Close()
+
+	// 2. Agent A reconnects on a fresh client and waits for completion.
+	clientA2 := dial(codeA, false)
+	defer clientA2.Close()
+	rawWait, err := clientA2.Request(ctx, "task.wait", proto.TaskWaitParams{
+		TaskID:     created.Task.ID,
+		TimeoutSec: 10,
+	})
+	if err != nil {
+		t.Fatalf("task.wait after reconnect: %v", err)
+	}
+	var waited proto.TaskWaitResult
+	_ = json.Unmarshal(rawWait, &waited)
+	if !waited.Done || waited.Task.Status != proto.TaskStatusSucceeded || waited.Task.Reply != "async ok" {
+		t.Fatalf("unexpected task.wait after reconnect: %+v", waited)
+	}
+
+	// 3. Agent B cannot see or inspect Agent A's task.
+	clientB := dial(codeB, false)
+	defer clientB.Close()
+	if _, err := clientB.Request(ctx, "task.status", proto.TaskIDParams{TaskID: created.Task.ID}); err == nil {
+		t.Fatalf("expected Agent B task.status on Agent A's task to fail")
+	}
+
+	// 4. Readonly token can read task.status & task.logs within AllowedRoots, but cannot create/cancel/prune.
+	clientRO := dial(codeRO, false)
+	defer clientRO.Close()
+	if _, err := clientRO.Request(ctx, "task.status", proto.TaskIDParams{TaskID: created.Task.ID}); err != nil {
+		t.Fatalf("expected readonly task.status in allowedRoots to succeed, got %v", err)
+	}
+	if _, err := clientRO.Request(ctx, "task.create", proto.TaskCreateParams{Agent: "agy", Prompt: "nope", Cwd: workDir}); err == nil {
+		t.Fatalf("expected readonly task.create to be denied")
+	}
+	if _, err := clientRO.Request(ctx, "task.cancel", proto.TaskIDParams{TaskID: created.Task.ID}); err == nil {
+		t.Fatalf("expected readonly task.cancel to be denied")
+	}
+	if _, err := clientRO.Request(ctx, "task.prune", proto.TaskPruneParams{}); err == nil {
+		t.Fatalf("expected readonly task.prune to be denied")
+	}
+
+	// 5. P0-1 regression: root-restricted token CANNOT bypass AllowedRoots by passing non-tea agent + hc: sessionId with empty cwd.
+	_, err = clientA2.Request(ctx, "task.create", proto.TaskCreateParams{
+		Agent:     "agy",
+		SessionID: "hc:t1",
+		Prompt:    "attempt root bypass",
+	})
+	var rpcErr *hostclient.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != "forbidden" {
+		t.Fatalf("expected forbidden for non-tea task.create with empty cwd and hc: sessionId, got %v", err)
+	}
+
+	// 6. Audit log must record task:agy and NEVER contain the prompt text.
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if strings.Contains(string(rawAudit), "SUPER_SECRET_PROMPT_NEVER_AUDIT") {
+		t.Fatalf("audit log leaked prompt text!")
+	}
+	if !strings.Contains(string(rawAudit), `"command":"task:agy"`) {
+		t.Fatalf("expected redacted command task:agy in audit log, got %s", string(rawAudit))
 	}
 }

@@ -3,6 +3,7 @@ import type {
   HostStatus,
   InteractionRequest,
   SessionItem,
+  TaskSummary,
   ToolActivity,
   TranscriptEntry,
 } from "../transport/types";
@@ -21,6 +22,7 @@ export interface SessionChatState {
 export interface AppState {
   statusByHost: Record<string, HostStatus>;
   sessionsByHost: Record<string, SessionItem[]>;
+  tasksByHost: Record<string, TaskSummary[]>;
   chatByKey: Record<string, SessionChatState>;
 }
 
@@ -41,6 +43,7 @@ export function emptyChatState(): SessionChatState {
 export const initialAppState: AppState = {
   statusByHost: {},
   sessionsByHost: {},
+  tasksByHost: {},
   chatByKey: {},
 };
 
@@ -48,6 +51,7 @@ export type AppAction =
   | { type: "host_event"; ev: HostEvent }
   | { type: "set_status"; status: HostStatus }
   | { type: "set_sessions"; hostId: string; sessions: SessionItem[] }
+  | { type: "set_tasks"; hostId: string; tasks: TaskSummary[] }
   | { type: "remove_host"; hostId: string }
   | {
       type: "set_history";
@@ -107,12 +111,20 @@ function removeHostState(state: AppState, hostId: string): AppState {
   delete statusByHost[hostId];
   const sessionsByHost = { ...state.sessionsByHost };
   delete sessionsByHost[hostId];
+  const tasksByHost = { ...state.tasksByHost };
+  delete tasksByHost[hostId];
   const prefix = `${hostId}::`;
   const chatByKey: Record<string, SessionChatState> = {};
   for (const [k, v] of Object.entries(state.chatByKey)) {
     if (!k.startsWith(prefix)) chatByKey[k] = v;
   }
-  return { statusByHost, sessionsByHost, chatByKey };
+  return { statusByHost, sessionsByHost, tasksByHost, chatByKey };
+}
+
+function upsertTask(list: TaskSummary[], next: TaskSummary): TaskSummary[] {
+  const idx = list.findIndex((t) => t.id === next.id);
+  const updated = idx >= 0 ? list.map((t, i) => (i === idx ? next : t)) : [next, ...list];
+  return updated.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
 }
 
 function prependUniqueEntries(older: TranscriptEntry[], existing: TranscriptEntry[]): TranscriptEntry[] {
@@ -163,6 +175,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         sessionsByHost: { ...state.sessionsByHost, [action.hostId]: action.sessions },
         chatByKey: reconcileIdleChats(state.chatByKey, action.hostId, action.sessions),
       };
+    case "set_tasks":
+      return { ...state, tasksByHost: { ...state.tasksByHost, [action.hostId]: action.tasks } };
     case "remove_host":
       return removeHostState(state, action.hostId);
     case "set_history":
@@ -324,11 +338,27 @@ const onInteractionClosed: EventHandler = (state, hostId, data) => {
   return { ...state, sessionsByHost: { ...state.sessionsByHost, [hostId]: updated } };
 };
 
+const onTaskUpsert: EventHandler = (state, hostId, data) => {
+  const item = data as unknown as TaskSummary;
+  if (!item.id) return state;
+  const cur = state.tasksByHost[hostId] ?? [];
+  return { ...state, tasksByHost: { ...state.tasksByHost, [hostId]: upsertTask(cur, item) } };
+};
+
+const onTaskRemoved: EventHandler = (state, hostId, data) => {
+  const tid = typeof data.taskId === "string" ? data.taskId : "";
+  if (!tid) return state;
+  const cur = state.tasksByHost[hostId] ?? [];
+  return { ...state, tasksByHost: { ...state.tasksByHost, [hostId]: cur.filter((t) => t.id !== tid) } };
+};
+
 const HOST_EVENT_HANDLERS: Record<string, EventHandler> = {
   "host.status": onHostStatus,
   "sessions.snapshot": onSessionsSnapshot,
   "session.upsert": onSessionUpsert,
   "session.removed": onSessionRemoved,
+  "task.upsert": onTaskUpsert,
+  "task.removed": onTaskRemoved,
   "chat.block_update": onBlockUpdate,
   "chat.tool_event": onToolEvent,
   "chat.settled": onChatSettled,

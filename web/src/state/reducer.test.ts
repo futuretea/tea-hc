@@ -212,4 +212,37 @@ describe("appReducer state transitions and cleanup", () => {
     expect(chat?.entries[0]?.text).toContain("Partial reply");
     expect(chat?.entries[0]?.text).toContain("**Error:** upstream timeout");
   });
+
+  it("handles task.upsert and task.removed events cleanly", () => {
+    let state = appReducer(initialAppState, {
+      type: "host_event",
+      ev: {
+        hostId: "h1",
+        event: "task.upsert",
+        data: {
+          id: "task-001122334455",
+          agent: "codex",
+          status: "running",
+          approvalSupported: false,
+          sessionSupported: true,
+          cancelSupported: true,
+          timeoutSec: 1800,
+          createdAt: "2027-01-02T08:00:00Z",
+          updatedAt: "2027-01-02T08:00:01Z",
+          logBytes: 12,
+        },
+      },
+    });
+    expect(state.tasksByHost["h1"]?.[0]?.status).toBe("running");
+
+    state = appReducer(state, {
+      type: "host_event",
+      ev: {
+        hostId: "h1",
+        event: "task.removed",
+        data: { taskId: "task-001122334455" },
+      },
+    });
+    expect(state.tasksByHost["h1"]).toHaveLength(0);
+  });
 });

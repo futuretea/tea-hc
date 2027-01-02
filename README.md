@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/insta
 
 ## Features
 
-- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`), `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check), and extensible non-interactive coding agent adapters (`codex`, `kimi`, `agy`, `claude`, `acpx` ACP) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Supports scoped revocable pairing tokens (`tea-hc token create|ls|revoke` with `readonly`/`agent`/`admin` roles, `allowedRoots`, fine-grained `--no-exec` / `--no-terminal` / `--no-write` / `--no-agent` / `--allow-approve`, and `--ttl`), `0600` rotated JSONL audit logging (`--audit-log`), and chunked SHA-256 verified file transfers (`tea-hc cp`).
-- **Headless static CLI & MCP (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting multi-host aliases (`host add <alias> [--overwrite]`, explicit `--host <alias>`), stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), smart remote/local `tea-hc doctor`, `tea-hc cp`, `tea-hc mcp` (thin stdio MCP server), `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), and unified agent delegation (`ask --agent <tea|codex|kimi|agy|claude|acp:<name>|auto>`, `history`, `abort`, `respond`).
+- **Host daemon (`tea-hc daemon`)**: bridges `hc` (`herdr-core` OpenRPC + framed binary `events.subscribe` / `terminal.attach`), `@futuretea/tea`'s local `hc-bridge` Unix socket (`0700`/`0600` + OS Peer UID check), extensible coding agent adapters (`codex`, `kimi`, `agy`, `claude`, `acpx` ACP), and a **persistent async task engine** (`tasks.json` + scrubbed per-task streaming logs, up to 6h task timeouts, idempotent submission, per-token isolation, crash/restart `interrupted` recovery) over one unified E2E-encrypted WebSocket protocol (Local / LAN / `tea-relay`). Supports scoped revocable pairing tokens (`tea-hc token create|ls|revoke` with `readonly`/`agent`/`admin` roles, `allowedRoots`, fine-grained `--no-exec` / `--no-terminal` / `--no-write` / `--no-agent` / `--allow-approve`, and `--ttl`), `0600` rotated JSONL audit logging (`--audit-log`), and chunked SHA-256 verified file transfers (`tea-hc cp`).
+- **Headless static CLI & MCP (`-tags headless`, `CGO_ENABLED=0`)**: zero-GUI static binary supporting multi-host aliases (`host add <alias> [--overwrite]`, explicit `--host <alias>`), stateless `TEA_HC_PAIR_URI` targeting, `--json`, deterministic exit codes (`0/1/2/3/4`), smart remote/local `tea-hc doctor`, `tea-hc cp`, `tea-hc mcp` (thin stdio MCP server including `ask(async:true)` and `task_*` tools), `tea-hc --skill`, `herdr`-native RPCs (`exec`, `read`, `send`, `keys`, `interrupt`, `wait`, `new`, `kill`), unified agent delegation (`ask --agent <tea|codex|kimi|agy|claude|acp:<name>|auto> [--async]`), and persistent task control (`task ls|status|logs|wait|result|cancel|prune`, `history`, `abort`, `respond`).
 - **Desktop client (`tea-hc`)**: built on `github.com/egoist/mygo` WebView mode with an embedded React + TypeScript + `xterm.js` frontend decoupled via `TeaHcTransport`.
 - **Pairing (`tea-hc pair`)**: prints or rotates (`--rotate`) `tea-hc://connect?u=...&k=...` URIs backed by `0600` symlink-safe `daemon.json`.
 
@@ -55,7 +55,7 @@ tea-hc token revoke <tokenId> --yes
 > - On `--role agent`, capabilities (`exec`, `terminal`, `file.write`, `agent`, `approve`) are enforced consistently across Daemon RPC, CLI, MCP, and Desktop UI. `--no-exec` also disables shell terminal creation and PTY/input control unless `--allow-terminal` is explicitly granted.
 > - `--root` (`allowedRoots`) is enforced strictly on `file.stat`/`file.get`/`file.put` (with symlink refusal) and as the required starting `cwd` for `host.exec`, `session.create`, and `agent.ask`. Because commands and agents run under the host OS user (not a chroot/container), use `--role readonly` (or `--no-exec --no-terminal --no-agent` / OS user isolation) when strict filesystem sandboxing is required.
 
-Upgrading a running host daemon in place: `curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh -s -- --restart` (or pass `--min-version 0.4.0` to skip download when already up to date). Manual service templates remain available in [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist).
+Upgrading a running host daemon in place: `curl -fsSL https://raw.githubusercontent.com/futuretea/tea-hc/main/scripts/install.sh | sh -s -- --restart` (or pass `--min-version 0.5.0` to skip download when already up to date). Manual service templates remain available in [deploy/tea-hc-daemon.service](deploy/tea-hc-daemon.service) and [deploy/com.futuretea.tea-hc.daemon.plist](deploy/com.futuretea.tea-hc.daemon.plist).
 
 ## Ephemeral Agent / ChatGPT Linux Shell Quickstart (Multi-Host)
 
@@ -72,7 +72,11 @@ tea-hc --host dev-mac doctor --json
 tea-hc --host dev-mac info --json
 tea-hc --host dev-mac exec --cwd /srv/app -- git status -s
 tea-hc --host dev-mac ask --cwd /srv/app --json "Summarize failing tests and propose a minimal fix"
-tea-hc --host dev-mac ask --agent codex --cwd /srv/app --json "Review internal/auth"
+tea-hc --host dev-mac ask --async --agent codex --cwd /srv/app --timeout 30m --idempotency-key rev-1 --json "Refactor auth and run tests"
+tea-hc --host dev-mac task wait <taskId> --timeout 30m --json
+tea-hc --host dev-mac task logs <taskId> --tail 80
+tea-hc --host dev-mac task result <taskId> --json
+tea-hc --host dev-mac task ls --json
 tea-hc --host dev-mac cp ./patch.diff :/srv/app/patch.diff --overwrite --json
 tea-hc --host dev-mac ls --json            # active sessions only (--all includes finished)
 tea-hc --host dev-mac new --cwd /srv/app --name tests -- go test ./...

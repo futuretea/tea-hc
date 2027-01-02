@@ -179,7 +179,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcReq) rpcResp {
 	case "ping":
 		return rpcResp{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		return rpcResp{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}}
+		return rpcResp{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": allToolDefinitions()}}
 	case "tools/call":
 		return s.handleToolCall(ctx, req)
 	default:

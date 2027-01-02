@@ -13,6 +13,7 @@ import (
 
 	"github.com/futuretea/tea-hc/internal/daemon/agents"
 	"github.com/futuretea/tea-hc/internal/daemon/audit"
+	"github.com/futuretea/tea-hc/internal/daemon/tasks"
 	"github.com/futuretea/tea-hc/internal/hcclient"
 	"github.com/futuretea/tea-hc/internal/notify"
 	"github.com/futuretea/tea-hc/internal/teabridge"
@@ -51,51 +52,19 @@ type realHCBackend struct {
 	c *hcclient.Client
 }
 
-func (r realHCBackend) ListTerminals(ctx context.Context) ([]hcclient.Terminal, error) {
-	return r.c.ListTerminals(ctx)
-}
-
-func (r realHCBackend) RunTerminal(ctx context.Context, params hcclient.RunParams) (hcclient.Terminal, error) {
-	return r.c.RunTerminal(ctx, params)
-}
-
-func (r realHCBackend) KillTerminal(ctx context.Context, addr string) error   { return r.c.KillTerminal(ctx, addr) }
+func (r realHCBackend) ListTerminals(ctx context.Context) ([]hcclient.Terminal, error) { return r.c.ListTerminals(ctx) }
+func (r realHCBackend) RunTerminal(ctx context.Context, p hcclient.RunParams) (hcclient.Terminal, error) { return r.c.RunTerminal(ctx, p) }
+func (r realHCBackend) KillTerminal(ctx context.Context, addr string) error { return r.c.KillTerminal(ctx, addr) }
 func (r realHCBackend) RemoveTerminal(ctx context.Context, addr string) error { return r.c.RemoveTerminal(ctx, addr) }
-func (r realHCBackend) ServerStatus(ctx context.Context) (hcclient.ServerStatusResult, error) {
-	return r.c.ServerStatus(ctx)
-}
-
-func (r realHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) {
-	return r.c.Subscribe(ctx)
-}
-
-func (r realHCBackend) Attach(ctx context.Context, address string, cols, rows uint16, history int) (PTYHandle, hcclient.Terminal, error) {
-	return r.c.Attach(ctx, address, cols, rows, history)
-}
-
-func (r realHCBackend) ReadTerminal(ctx context.Context, params hcclient.ReadParams) (hcclient.ReadResult, error) {
-	return r.c.ReadTerminal(ctx, params)
-}
-
-func (r realHCBackend) SendTerminal(ctx context.Context, params hcclient.SendParams) (hcclient.SendResult, error) {
-	return r.c.SendTerminal(ctx, params)
-}
-
-func (r realHCBackend) KeysTerminal(ctx context.Context, params hcclient.KeysParams) (hcclient.KeysResult, error) {
-	return r.c.KeysTerminal(ctx, params)
-}
-
-func (r realHCBackend) InterruptTerminal(ctx context.Context, params hcclient.InterruptParams) (hcclient.InterruptResult, error) {
-	return r.c.InterruptTerminal(ctx, params)
-}
-
-func (r realHCBackend) WaitTerminal(ctx context.Context, params hcclient.WaitParams) (hcclient.WaitResult, error) {
-	return r.c.WaitTerminal(ctx, params)
-}
-
-func (r realHCBackend) Exec(ctx context.Context, params hcclient.ExecParams) (hcclient.ExecResult, error) {
-	return r.c.Exec(ctx, params)
-}
+func (r realHCBackend) ServerStatus(ctx context.Context) (hcclient.ServerStatusResult, error) { return r.c.ServerStatus(ctx) }
+func (r realHCBackend) Subscribe(ctx context.Context) ([]hcclient.Terminal, uint64, <-chan hcclient.EventNotification, func() error, error) { return r.c.Subscribe(ctx) }
+func (r realHCBackend) Attach(ctx context.Context, a string, c, rows uint16, h int) (PTYHandle, hcclient.Terminal, error) { return r.c.Attach(ctx, a, c, rows, h) }
+func (r realHCBackend) ReadTerminal(ctx context.Context, p hcclient.ReadParams) (hcclient.ReadResult, error) { return r.c.ReadTerminal(ctx, p) }
+func (r realHCBackend) SendTerminal(ctx context.Context, p hcclient.SendParams) (hcclient.SendResult, error) { return r.c.SendTerminal(ctx, p) }
+func (r realHCBackend) KeysTerminal(ctx context.Context, p hcclient.KeysParams) (hcclient.KeysResult, error) { return r.c.KeysTerminal(ctx, p) }
+func (r realHCBackend) InterruptTerminal(ctx context.Context, p hcclient.InterruptParams) (hcclient.InterruptResult, error) { return r.c.InterruptTerminal(ctx, p) }
+func (r realHCBackend) WaitTerminal(ctx context.Context, p hcclient.WaitParams) (hcclient.WaitResult, error) { return r.c.WaitTerminal(ctx, p) }
+func (r realHCBackend) Exec(ctx context.Context, p hcclient.ExecParams) (hcclient.ExecResult, error) { return r.c.Exec(ctx, p) }
 
 // Options configures the host daemon.
 type Options struct {
@@ -135,6 +104,7 @@ type Daemon struct {
 	hc               HCBackend
 	bridge           *teabridge.Server
 	agents           *agents.Registry
+	tasks            *tasks.Manager
 	sink             notify.Sink
 	audit            audit.Logger
 	stateMu          sync.RWMutex
@@ -257,6 +227,9 @@ func New(opts Options) (*Daemon, error) {
 		OnUnbind:   d.onTeaUnbind,
 		OnEvent:    d.onTeaEvent,
 	})
+	if err := d.initTasks(); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -369,6 +342,9 @@ func (d *Daemon) Close() error {
 
 	// Close active client sessions and relay rooms before teardown/wg.Wait so
 	// concurrent syncRelayRooms cannot call wg.Add(1) during shutdown.
+	if d.tasks != nil {
+		_ = d.tasks.Close()
+	}
 	d.closeAllClients()
 	d.closeRelayRooms()
 

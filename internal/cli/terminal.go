@@ -326,3 +326,36 @@ func emitKillResult(g globalOpts, id string, rmAfter bool, raw json.RawMessage, 
 	fmt.Fprintln(stdio.Stdout, id)
 	return ExitOK
 }
+
+func cmdAbort(ctx context.Context, g globalOpts, args []string, stdio IO) int {
+	if hasHelpFlag(args) {
+		fmt.Fprint(stdio.Stdout, subcommandHelp["abort"])
+		return ExitOK
+	}
+	fs := newSubFlagSet("abort", &g, stdio.Stderr)
+	pos, err := parseFlexFlags(fs, args)
+	if err != nil || len(pos) != 1 || normalizeSessionID(pos[0]) == "" {
+		if err == nil {
+			fmt.Fprintln(stdio.Stderr, "tea-hc abort: single session ID required")
+		}
+		return ExitUsage
+	}
+	id := normalizeSessionID(pos[0])
+	tc, code := connectTarget(ctx, stdio, g)
+	if code != ExitOK {
+		return code
+	}
+	defer tc.client.Close()
+	rctx, cancel := rpcContext(ctx, g, defaultRPCTimeout)
+	raw, err := tc.client.Request(rctx, "session.abort", proto.SessionIDParams{SessionID: id})
+	cancel()
+	if err != nil {
+		return reportRPCError(stdio.Stderr, err, tc.secrets)
+	}
+	if g.JSON {
+		fmt.Fprintf(stdio.Stdout, "%s\n", strings.TrimSpace(string(raw)))
+		return ExitOK
+	}
+	fmt.Fprintf(stdio.Stdout, "aborted %s\n", id)
+	return ExitOK
+}

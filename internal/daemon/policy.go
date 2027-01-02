@@ -209,7 +209,8 @@ func isASCII(s string) bool {
 
 func checkMethodRole(p ClientPolicy, method string, params json.RawMessage) *proto.RPCError {
 	switch method {
-	case "host.info", "sessions.list", "terminal.read", "session.history", "file.stat", "file.get":
+	case "host.info", "sessions.list", "terminal.read", "session.history", "file.stat", "file.get",
+		"task.list", "task.status", "task.logs", "task.result", "task.wait":
 		return nil
 	case "token.create", "token.list", "token.revoke", "audit.recent":
 		return &proto.RPCError{Code: "forbidden", Message: "admin role required for " + method}
@@ -235,6 +236,9 @@ var methodRequiredCap = map[string]string{
 	"session.set_model":    "agent",
 	"session.set_thinking": "agent",
 	"agent.ask":            "agent",
+	"task.create":          "agent",
+	"task.cancel":          "agent",
+	"task.prune":           "agent",
 	"interaction.respond":  "approve",
 }
 
@@ -290,6 +294,8 @@ func (d *Daemon) checkMethodScope(p ClientPolicy, method string, params json.Raw
 	switch method {
 	case "session.create", "host.exec", "agent.ask":
 		return checkRequiredCwd(p.AllowedRoots, extractField(params, "cwd"))
+	case "task.create":
+		return d.checkTaskCreateScope(p.AllowedRoots, params)
 	case "session.kill", "session.rm":
 		sid := extractField(params, "sessionId")
 		if p.Role == RoleAgent && !d.isSessionOwnedBy(sid, p.TokenID) {
@@ -303,6 +309,19 @@ func (d *Daemon) checkMethodScope(p ClientPolicy, method string, params json.Raw
 	default:
 		return nil
 	}
+}
+
+func (d *Daemon) checkTaskCreateScope(roots []string, params json.RawMessage) *proto.RPCError {
+	cwd := extractField(params, "cwd")
+	if cwd == "" {
+		sid := extractField(params, "sessionId")
+		agent := strings.ToLower(extractField(params, "agent"))
+		isTeaTarget := agent == "tea" || ((agent == "" || agent == "auto") && (strings.HasPrefix(sid, "hc:") || strings.HasPrefix(sid, "tea:")))
+		if sid != "" && isTeaTarget {
+			return d.checkSessionCwdInRoots(roots, sid)
+		}
+	}
+	return checkRequiredCwd(roots, cwd)
 }
 
 func checkRequiredCwd(roots []string, cwd string) *proto.RPCError {

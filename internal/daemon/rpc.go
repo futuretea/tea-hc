@@ -58,8 +58,7 @@ func buildRPCResponse(reqID string, res any, rpcErr *proto.RPCError) proto.Envel
 		resp.Error = rpcErr
 		return resp
 	}
-	raw, _ := json.Marshal(res)
-	resp.Result = raw
+	resp.Result, _ = json.Marshal(res)
 	return resp
 }
 
@@ -69,19 +68,15 @@ func (d *Daemon) sendRPCResponse(cs *clientSession, reqID string, resp proto.Env
 		return true
 	}
 	if errors.Is(err, e2e.ErrFrameTooLarge) {
-		_ = cs.sendJSON(d.ctx, proto.Envelope{
-			Type: "res",
-			ID:   reqID,
-			Error: &proto.RPCError{
-				Code:    "response_too_large",
-				Message: "response exceeded E2E frame size limit",
-			},
-		})
+		_ = cs.sendJSON(d.ctx, proto.Envelope{Type: "res", ID: reqID, Error: &proto.RPCError{Code: "response_too_large", Message: "response exceeded E2E frame size limit"}})
 	}
 	return false
 }
 
 func (d *Daemon) dispatchRPC(ctx context.Context, cs *clientSession, method string, params json.RawMessage) (any, func(ok bool), *proto.RPCError) {
+	if strings.HasPrefix(method, "task.") {
+		return d.dispatchTaskRPC(ctx, cs, method, params)
+	}
 	handlers := map[string]rpcHandler{
 		"host.info":            d.rpcHostInfo,
 		"host.exec":            d.rpcHostExec,
@@ -147,6 +142,7 @@ func (d *Daemon) rpcHostInfo(_ context.Context, cs *clientSession, _ json.RawMes
 		TeaCount:        teaCount,
 		TerminalCount:   liveCount,
 		FinishedCount:   finishedCount,
+		ActiveTasks:     d.activeTaskCount(cs.policy),
 		ActiveClients:   activeClients,
 		Version:         d.opts.Version,
 		Role:            cs.policy.Role,

@@ -354,6 +354,10 @@ var allowedDesktopRPCMethods = map[string]bool{
 	"session.set_model":    true,
 	"session.set_thinking": true,
 	"interaction.respond":  true,
+	"task.list":            true,
+	"task.status":          true,
+	"task.logs":            true,
+	"task.cancel":          true,
 }
 
 // Request forwards an explicitly allowlisted non-secret UI RPC method over the host's E2E session.

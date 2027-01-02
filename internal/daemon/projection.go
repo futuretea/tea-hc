@@ -21,6 +21,9 @@ func (d *Daemon) onTeaBind(snap teabridge.SessionSnapshot) {
 
 func (d *Daemon) onTeaUnbind(key string) {
 	d.notifySessionInteractionUnbound(key)
+	if d.tasks != nil {
+		d.tasks.OnTeaDisconnected(key)
+	}
 	if item := d.buildSingleSession(key); item != nil {
 		// Terminal still exists in hc -> gracefully degrades to TerminalOnly.
 		d.broadcastScopedEvent("session.upsert", item.Cwd, item)
@@ -30,6 +33,9 @@ func (d *Daemon) onTeaUnbind(key string) {
 }
 
 func (d *Daemon) onTeaEvent(ev teabridge.Event) {
+	if d.tasks != nil {
+		d.tasks.OnTeaEvent(ev.Key, ev.Type, ev.Payload)
+	}
 	switch ev.Type {
 	case "session_meta", "agent_state":
 		d.broadcastUpsert(ev.Key)

@@ -181,3 +181,87 @@ printf '{"session_id":"km-err","error":{"message":"quota exhausted"}}\n'
 		t.Fatalf("expected rune-safe prefix truncation %q, got %q", "你好...", trunc)
 	}
 }
+
+func TestStrictAgentStatusAndEmptyOutputRejection(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name       string
+		script     string
+		wantStatus string
+		wantErrSub string
+	}{
+		{"agy-success", `printf '{"conversation_id":"c1","status":"SUCCESS","response":"done"}\n'`, "settled", ""},
+		{"agy-success-empty", `printf '{"conversation_id":"c1","status":"SUCCESS","response":""}\n'`, "error", "empty reply"},
+		{"agy-failed", `printf '{"conversation_id":"c1","status":"FAILED","message":"model crash"}\n'`, "error", "model crash"},
+		{"agy-error", `printf '{"conversation_id":"c1","status":"ERROR","error":"bad prompt"}\n'`, "error", "bad prompt"},
+		{"agy-canceled", `printf '{"conversation_id":"c1","status":"CANCELLED"}\n'`, "canceled", "canceled"},
+		{"agy-timeout", `printf '{"conversation_id":"c1","status":"TIMEOUT"}\n'`, "timed_out", "timed out"},
+		{"agy-pending", `printf '{"conversation_id":"c1","status":"PENDING","detail":"approve tool"}\n'`, "pending_interaction", ""},
+		{"agy-unknown-status", `printf '{"conversation_id":"c1","status":"WEIRD_STATE","response":"maybe"}\n'`, "error", "unrecognized agent status"},
+		{"agy-exit0-empty", `true`, "error", "empty"},
+		{"agy-exit0-nonjson", `printf 'plain text noise\n'`, "error", "unrecognized non-JSON"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := writeFakeBin(t, dir, "agy-"+tc.name, tc.script)
+			reg := NewRegistry(newAgyAdapter(bin))
+			res, err := reg.Run(context.Background(), proto.AgentAskParams{Agent: "agy", Prompt: "hi"})
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if res.Status != tc.wantStatus {
+				t.Fatalf("got status %q (err=%q reply=%q), want %q", res.Status, res.Error, res.Reply, tc.wantStatus)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(strings.ToLower(res.Error), strings.ToLower(tc.wantErrSub)) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErrSub, res.Error)
+			}
+		})
+	}
+
+	// Codex exit-0 with meta-only JSONL, empty output, or empty-message turn.failed MUST NOT report settled.
+	codexMetaOnly := writeFakeBin(t, dir, "codex-meta", `cat >/dev/null; printf '{"type":"thread.started","thread_id":"th-empty"}\n'`)
+	codexEmpty := writeFakeBin(t, dir, "codex-empty", `cat >/dev/null`)
+	codexEmptyFail := writeFakeBin(t, dir, "codex-empty-fail", `cat >/dev/null; printf '{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}\n{"type":"turn.failed"}\n'`)
+	for _, bin := range []string{codexMetaOnly, codexEmpty, codexEmptyFail} {
+		reg := NewRegistry(newCodexAdapter(bin))
+		res, err := reg.Run(context.Background(), proto.AgentAskParams{Agent: "codex", Prompt: "hi"})
+		if err != nil || res.Status != "error" {
+			t.Fatalf("expected codex empty/meta-only/empty-fail -> status=error, got res=%+v err=%v", res, err)
+		}
+	}
+	// P2-3: pending_interaction with error field must stay pending_interaction.
+	agyPendErr := writeFakeBin(t, dir, "agy-pend-err", `printf '{"conversation_id":"c2","status":"pending_interaction","error":"needs confirmation"}\n'`)
+	resPE, err := NewRegistry(newAgyAdapter(agyPendErr)).Run(context.Background(), proto.AgentAskParams{Agent: "agy", Prompt: "hi"})
+	if err != nil || resPE.Status != "pending_interaction" {
+		t.Fatalf("expected pending_interaction preserved even with error field, got res=%+v err=%v", resPE, err)
+	}
+}
+
+func TestAsyncRunWithOptionsLongTimeoutAndStreaming(t *testing.T) {
+	dir := t.TempDir()
+	agyBin := writeFakeBin(t, dir, "agy-long", `
+echo "stderr progress line" >&2
+printf '{"conversation_id":"c-long","status":"SUCCESS","response":"args:%s"}\n' "$*"
+`)
+	reg := NewRegistry(newAgyAdapter(agyBin))
+	var streamed strings.Builder
+	res, err := reg.RunWithOptions(context.Background(), proto.AgentAskParams{
+		Agent:      "agy",
+		Prompt:     "long task",
+		TimeoutSec: 1800,
+	}, RunOptions{
+		MaxTimeoutSec: MaxTaskTimeoutSec,
+		OnOutput: func(stream string, chunk []byte) {
+			streamed.WriteString(stream + ":" + string(chunk))
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunWithOptions: %v", err)
+	}
+	if res.Status != "settled" || !strings.Contains(res.Reply, "--print-timeout 1800s") {
+		t.Fatalf("expected 1800s timeout passed to agy, got %+v", res)
+	}
+	if !strings.Contains(streamed.String(), "stderr:stderr progress line") {
+		t.Fatalf("expected streamed stderr callback, got %q", streamed.String())
+	}
+}

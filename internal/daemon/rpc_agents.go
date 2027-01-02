@@ -66,12 +66,8 @@ func buildAuditEntry(cs *clientSession, method string, params json.RawMessage, r
 }
 
 func extractRedactedCommand(method string, params json.RawMessage) string {
-	if method == "agent.ask" {
-		agent := strings.TrimSpace(extractField(params, "agent"))
-		if agent == "" {
-			agent = "auto"
-		}
-		return "agent:" + agent
+	if cmd, ok := extractAgentOrTaskCommand(method, params); ok {
+		return cmd
 	}
 	if method != "host.exec" && method != "session.create" {
 		return ""
@@ -91,6 +87,19 @@ func extractRedactedCommand(method string, params json.RawMessage) string {
 		return "shell-line"
 	}
 	return strings.TrimSpace(p.Kind)
+}
+
+func extractAgentOrTaskCommand(method string, params json.RawMessage) (string, bool) {
+	if method == "agent.ask" {
+		return "agent:" + defaultStr(strings.TrimSpace(extractField(params, "agent")), "auto"), true
+	}
+	if method == "task.create" {
+		return "task:" + defaultStr(strings.TrimSpace(extractField(params, "agent")), "auto"), true
+	}
+	if strings.HasPrefix(method, "task.") {
+		return extractField(params, "taskId"), true
+	}
+	return "", false
 }
 
 func (d *Daemon) rpcSessionRemove(ctx context.Context, _ *clientSession, params json.RawMessage) (any, func(bool), *proto.RPCError) {

@@ -16,15 +16,11 @@ type teaMetaAdapter struct {
 }
 
 func newTeaMetaAdapter(bin string) Adapter { return teaMetaAdapter{bin: bin} }
-
 func (t teaMetaAdapter) Name() string           { return "tea" }
 func (t teaMetaAdapter) Protocol() string       { return "hc-bridge" }
 func (t teaMetaAdapter) SupportsSession() bool  { return true }
 func (t teaMetaAdapter) SupportsApproval() bool { return true }
-func (t teaMetaAdapter) Available() bool {
-	_, err := exec.LookPath(t.bin)
-	return err == nil
-}
+func (t teaMetaAdapter) Available() bool        { _, err := exec.LookPath(t.bin); return err == nil }
 func (t teaMetaAdapter) Run(_ context.Context, _ proto.AgentAskParams) (proto.AgentAskResult, error) {
 	return proto.AgentAskResult{}, fmt.Errorf("%w: use native hc-bridge session flow for tea", ErrInvalidRequest)
 }
@@ -33,7 +29,7 @@ type cliAdapter struct {
 	name     string
 	bin      string
 	protocol string
-	buildCmd func(req proto.AgentAskParams) (argv []string, stdin string, err error)
+	buildCmd func(req proto.AgentAskParams, maxTimeoutSec int) (argv []string, stdin string, err error)
 	parseOut func(stdout, stderr string) proto.AgentAskResult
 }
 
@@ -47,11 +43,15 @@ func (c cliAdapter) Available() bool {
 }
 
 func (c cliAdapter) Run(ctx context.Context, req proto.AgentAskParams) (proto.AgentAskResult, error) {
-	argv, stdin, err := c.buildCmd(req)
+	return c.RunWithOptions(ctx, req, RunOptions{MaxTimeoutSec: maxAdapterTimeout})
+}
+
+func (c cliAdapter) RunWithOptions(ctx context.Context, req proto.AgentAskParams, opts RunOptions) (proto.AgentAskResult, error) {
+	argv, stdin, err := c.buildCmd(req, opts.MaxTimeoutSec)
 	if err != nil {
 		return proto.AgentAskResult{}, err
 	}
-	out := runBoundedCommand(ctx, c.bin, argv, req.Cwd, stdin)
+	out := runBoundedCommand(ctx, c.bin, argv, req.Cwd, stdin, opts.OnOutput)
 	parsed := c.parseOut(out.stdout, out.stderr)
 	return finalizeOutcome(req.Agent, c.protocol, out, parsed), nil
 }
@@ -61,7 +61,7 @@ func newCodexAdapter(bin string) Adapter {
 		name:     "codex",
 		bin:      bin,
 		protocol: "cli-json",
-		buildCmd: func(req proto.AgentAskParams) ([]string, string, error) {
+		buildCmd: func(req proto.AgentAskParams, _ int) ([]string, string, error) {
 			sid := strings.TrimSpace(req.SessionID)
 			model := strings.TrimSpace(req.Model)
 			if sid != "" {
@@ -110,8 +110,8 @@ func applyCodexEvent(res *proto.AgentAskResult, replies *[]string, ev codexEvent
 		res.Error = ev.Message
 		res.Status = "error"
 	}
-	if ev.Type == "turn.failed" && ev.Error.Message != "" {
-		res.Error = ev.Error.Message
+	if ev.Type == "turn.failed" {
+		res.Error = firstNonEmptyStr(ev.Error.Message, ev.Message, "codex turn failed")
 		res.Status = "error"
 	}
 }
@@ -135,8 +135,13 @@ func parseCodexJSONL(stdout, _ string) proto.AgentAskResult {
 	if len(replies) > 0 {
 		res.Reply = replies[len(replies)-1]
 		res.Kept = res.SessionID != ""
-	} else if !parsedAny {
-		res.Reply = strings.TrimSpace(stdout)
+	} else if !parsedAny && res.Status == "" {
+		res.Status = "error"
+		if strings.TrimSpace(stdout) == "" {
+			res.Error = "codex exited with empty output"
+		} else {
+			res.Error = "unrecognized non-JSON output from codex"
+		}
 	}
 	return res
 }
@@ -146,7 +151,7 @@ func newKimiAdapter(bin string) Adapter {
 		name:     "kimi",
 		bin:      bin,
 		protocol: "cli-json",
-		buildCmd: func(req proto.AgentAskParams) ([]string, string, error) {
+		buildCmd: func(req proto.AgentAskParams, _ int) ([]string, string, error) {
 			if len(req.Prompt) > maxArgvPromptBytes {
 				return nil, "", fmt.Errorf("%w: prompt exceeds %d-byte CLI argv limit for kimi", ErrInvalidRequest, maxArgvPromptBytes)
 			}
@@ -168,7 +173,7 @@ func newAgyAdapter(bin string) Adapter {
 		name:     "agy",
 		bin:      bin,
 		protocol: "cli-json",
-		buildCmd: func(req proto.AgentAskParams) ([]string, string, error) {
+		buildCmd: func(req proto.AgentAskParams, maxTimeoutSec int) ([]string, string, error) {
 			if len(req.Prompt) > maxArgvPromptBytes {
 				return nil, "", fmt.Errorf("%w: prompt exceeds %d-byte CLI argv limit for agy", ErrInvalidRequest, maxArgvPromptBytes)
 			}
@@ -179,7 +184,7 @@ func newAgyAdapter(bin string) Adapter {
 			if model := strings.TrimSpace(req.Model); model != "" {
 				argv = append(argv, "--model", model)
 			}
-			if sec := clampTimeoutSeconds(req.TimeoutSec); sec > 0 {
+			if sec := clampTimeoutSeconds(req.TimeoutSec, maxTimeoutSec); sec > 0 {
 				argv = append(argv, "--print-timeout", fmt.Sprintf("%ds", sec))
 			}
 			return append(argv, "--print="+req.Prompt), "", nil
@@ -193,7 +198,7 @@ func newClaudeAdapter(bin string) Adapter {
 		name:     "claude",
 		bin:      bin,
 		protocol: "cli-json",
-		buildCmd: func(req proto.AgentAskParams) ([]string, string, error) {
+		buildCmd: func(req proto.AgentAskParams, _ int) ([]string, string, error) {
 			argv := []string{"-p", "--output-format", "json"}
 			if sid := strings.TrimSpace(req.SessionID); sid != "" {
 				argv = append(argv, "--resume", sid)
@@ -219,7 +224,7 @@ func newACPXAdapter(bin string) Adapter {
 		name:     "acpx",
 		bin:      bin,
 		protocol: "acp",
-		buildCmd: func(req proto.AgentAskParams) ([]string, string, error) {
+		buildCmd: func(req proto.AgentAskParams, maxTimeoutSec int) ([]string, string, error) {
 			sub := strings.TrimPrefix(normalizeAgentName(req.Agent), "acp:")
 			if sub == "acpx" || !allowedACPXSubagents[sub] {
 				return nil, "", fmt.Errorf("%w: use acp:codex, acp:claude, acp:pi, or acp:openclaw", ErrInvalidRequest)
@@ -231,7 +236,7 @@ func newACPXAdapter(bin string) Adapter {
 			if model := strings.TrimSpace(req.Model); model != "" {
 				argv = append(argv, "--model", model)
 			}
-			if sec := clampTimeoutSeconds(req.TimeoutSec); sec > 0 {
+			if sec := clampTimeoutSeconds(req.TimeoutSec, maxTimeoutSec); sec > 0 {
 				argv = append(argv, "--timeout", strconv.Itoa(sec))
 			}
 			argv = append(argv, sub)
@@ -262,19 +267,55 @@ func extractResultFromObject(obj map[string]any) proto.AgentAskResult {
 	var res proto.AgentAskResult
 	res.SessionID = firstStringField(obj, "session_id", "sessionId", "conversationId", "conversation_id", "thread_id")
 	res.Reply = firstStringField(obj, "result", "reply", "text", "response", "output", "message")
-	if isErr, ok := obj["is_error"].(bool); ok && isErr {
-		res.Status = "error"
-		res.Error = firstNonEmptyStr(firstStringField(obj, "error", "result"), "agent reported error")
-	} else if errMsg := firstStringField(obj, "error"); errMsg != "" {
-		res.Status = "error"
-		res.Error = errMsg
-	}
+	applyObjectStatus(&res, obj)
+	applyObjectErrors(&res, obj)
 	if denials, ok := obj["permission_denials"].([]any); ok && len(denials) > 0 {
 		res.Status = "pending_interaction"
 		res.PendingDetail = fmt.Sprintf("agent blocked on %d permission denial(s); approve or run interactively on host", len(denials))
 	}
 	res.Kept = res.SessionID != ""
 	return res
+}
+
+func applyObjectStatus(res *proto.AgentAskResult, obj map[string]any) {
+	rawStatus := firstStringField(obj, "status")
+	if rawStatus == "" {
+		return
+	}
+	switch strings.ToLower(rawStatus) {
+	case "success", "succeeded", "ok", "completed", "settled", "done":
+		res.Status = "settled"
+	case "error", "failed", "fail":
+		res.Status = "error"
+		res.Error = firstNonEmptyStr(extractNestedError(obj), firstStringField(obj, "error_message", "message", "result", "response"), "agent reported status "+rawStatus)
+	case "cancelled", "canceled", "aborted":
+		res.Status = "canceled"
+		res.Error = firstNonEmptyStr(extractNestedError(obj), firstStringField(obj, "message", "reason"), "agent reported canceled")
+	case "timeout", "timed_out", "timedout":
+		res.Status = "timed_out"
+		res.Error = firstNonEmptyStr(extractNestedError(obj), firstStringField(obj, "message", "reason"), "agent timed out")
+	case "pending", "pending_interaction", "blocked", "needs_approval", "waiting_approval":
+		res.Status = "pending_interaction"
+		res.PendingDetail = firstNonEmptyStr(firstStringField(obj, "message", "detail", "reason"), "agent requires interactive approval on host")
+	default:
+		res.Status = "error"
+		res.Error = "unrecognized agent status: " + rawStatus
+	}
+}
+
+func applyObjectErrors(res *proto.AgentAskResult, obj map[string]any) {
+	if res.Status == "pending_interaction" {
+		return
+	}
+	if isErr, ok := obj["is_error"].(bool); ok && isErr {
+		res.Status = "error"
+		res.Error = firstNonEmptyStr(extractNestedError(obj), firstStringField(obj, "result", "response"), "agent reported error")
+		return
+	}
+	if errMsg := extractNestedError(obj); errMsg != "" {
+		res.Status = "error"
+		res.Error = errMsg
+	}
 }
 
 func parseStreamAgentJSON(stdout, _ string) proto.AgentAskResult {
@@ -296,22 +337,30 @@ func parseStreamAgentJSON(stdout, _ string) proto.AgentAskResult {
 	if res.Reply == "" && len(chunks) > 0 {
 		res.Reply = strings.TrimSpace(strings.Join(chunks, ""))
 	}
-	if !parsedAny && res.Reply == "" {
-		res.Reply = strings.TrimSpace(stdout)
+	if !parsedAny && res.Status == "" {
+		res.Status = "error"
+		if strings.TrimSpace(stdout) == "" {
+			res.Error = "agent exited with empty output"
+		} else {
+			res.Error = "unrecognized non-JSON output from agent"
+		}
 	}
 	res.Kept = res.SessionID != ""
 	return res
 }
 
 func applyStreamEvent(res *proto.AgentAskResult, chunks *[]string, obj map[string]any) {
-	if sid := firstStringField(obj, "session_id", "sessionId", "conversationId", "thread_id"); sid != "" {
+	if sid := firstStringField(obj, "session_id", "sessionId", "conversationId", "conversation_id", "thread_id"); sid != "" {
 		res.SessionID = sid
 	}
 	if txt := extractStreamText(obj); txt != "" {
 		*chunks = append(*chunks, txt)
 	}
-	if resultText := firstStringField(obj, "result"); resultText != "" {
+	if resultText := firstStringField(obj, "result", "response"); resultText != "" {
 		res.Reply = resultText
+	}
+	if evType := strings.ToLower(firstStringField(obj, "type")); evType == "" || evType == "result" || evType == "done" {
+		applyObjectStatus(res, obj)
 	}
 	applyStreamError(res, obj)
 }
@@ -390,8 +439,8 @@ func firstStringField(obj map[string]any, keys ...string) string {
 
 func firstNonEmptyStr(vals ...string) string {
 	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
 	}
 	return ""

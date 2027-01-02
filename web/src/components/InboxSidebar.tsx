@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { HostStatus, LocalHostServiceSnapshot, PendingApprovalItem, PublicHostProfile, SessionItem } from "../transport/types";
+import type { HostStatus, LocalHostServiceSnapshot, PendingApprovalItem, PublicHostProfile, SessionItem, TaskSummary } from "../transport/types";
 import { IconAlert, IconClose, IconPlus, IconTea, IconTerminal } from "./Icons";
 import { LocalHostStatusStrip, NewSessionDrawer, SidebarFooter, SidebarHostSection, SidebarToolbar } from "./SidebarControls";
 
@@ -8,8 +8,10 @@ interface InboxSidebarProps {
   activeHostId: string;
   status?: HostStatus;
   sessions: SessionItem[];
+  tasks?: TaskSummary[];
   pendingApprovals?: PendingApprovalItem[];
   activeSessionId: string;
+  activeTaskId?: string;
   defaultCwd: string;
   open: boolean;
   hostConnected: boolean;
@@ -21,6 +23,7 @@ interface InboxSidebarProps {
   onOpenPairModal: () => void;
   onRemoveHost: (hostId: string) => Promise<void>;
   onSelectSession: (sessionId: string) => void;
+  onSelectTask?: (taskId: string) => void;
   onCreateSession: (kind: "tea" | "shell", cwd?: string) => Promise<void>;
   onKillSession: (sessionId: string) => Promise<void>;
   onToggleTheme: () => void;
@@ -344,6 +347,66 @@ function useEscapeCloseMobile(open: boolean, onClose: () => void) {
   }, [open, onClose]);
 }
 
+function TaskGroupSection({ tasks, activeTaskId, onSelectTask }: { tasks: TaskSummary[]; activeTaskId: string; onSelectTask: (id: string) => void }) {
+  if (tasks.length === 0) return null;
+  return (
+    <section className="session-group" aria-label="Async tasks">
+      <div className="session-group-label"><span>Async Tasks</span><span className="group-count">{tasks.length}</span></div>
+      <ul className="session-list">
+        {tasks.map((t) => (
+          <li key={t.id} className="session-list-item">
+            <button type="button" className={`session-row ${t.id === activeTaskId ? "active" : ""}`} onClick={() => onSelectTask(t.id)}>
+              <div className="session-row-body">
+                <div className="session-row-top">
+                  <span className="session-name mono">{t.agent} · {t.id.slice(5, 11)}</span>
+                  <span className={`task-status-pill status-${t.status}`}>{t.status.replace("_", " ")}</span>
+                </div>
+                {t.cwd && <div className="session-row-meta"><span className="session-cwd mono">{formatShortCwd(t.cwd)}</span></div>}
+              </div>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function SidebarScrollBody({
+  props,
+  teaSessions,
+  terminalSessions,
+  hasQuery,
+  onOpenNewTea,
+}: {
+  props: InboxSidebarProps;
+  teaSessions: SessionItem[];
+  terminalSessions: SessionItem[];
+  hasQuery: boolean;
+  onOpenNewTea: () => void;
+}) {
+  return (
+    <div className="sidebar-scroll">
+      <SessionListBody
+        teaSessions={teaSessions}
+        terminalSessions={terminalSessions}
+        activeSessionId={props.activeTaskId ? "" : props.activeSessionId}
+        hostConnected={props.hostConnected}
+        hasQuery={hasQuery}
+        onSelectSession={props.onSelectSession}
+        onKillSession={props.onKillSession}
+        onOpenNewTea={onOpenNewTea}
+      />
+      {props.onSelectTask && (
+        <TaskGroupSection
+          tasks={props.tasks ?? []}
+          activeTaskId={props.activeTaskId ?? ""}
+          onSelectTask={(tid) => { props.onSelectTask!(tid); props.onCloseMobile(); }}
+        />
+      )}
+    </div>
+  );
+}
+
 export function InboxSidebar(props: InboxSidebarProps) {
   const [query, setQuery] = useState("");
   const creator = useSessionCreator(props.defaultCwd, props.hostConnected, props.onCreateSession, props.onCloseMobile);
@@ -356,48 +419,15 @@ export function InboxSidebar(props: InboxSidebarProps) {
     <>
       {props.open && <div className="sidebar-backdrop" onClick={props.onCloseMobile} aria-hidden="true" />}
       <aside className={`inbox-sidebar ${props.open ? "open" : ""}`} aria-label="Workspace sidebar">
-        <SidebarHostSection
-          hosts={props.hosts}
-          activeHostId={props.activeHostId}
-          status={props.status}
-          onSelectHost={props.onSelectHost}
-          onOpenPairModal={props.onOpenPairModal}
-          onRemoveHost={props.onRemoveHost}
-        />
+        <SidebarHostSection hosts={props.hosts} activeHostId={props.activeHostId} status={props.status} onSelectHost={props.onSelectHost} onOpenPairModal={props.onOpenPairModal} onRemoveHost={props.onRemoveHost} />
         {props.onJumpToApproval && (
-          <PendingApprovalsBanner
-            items={props.pendingApprovals ?? []}
-            activeHostId={props.activeHostId}
-            activeSessionId={props.activeSessionId}
-            onJump={(h, s) => { props.onJumpToApproval!(h, s); props.onCloseMobile(); }}
-          />
+          <PendingApprovalsBanner items={props.pendingApprovals ?? []} activeHostId={props.activeHostId} activeSessionId={props.activeSessionId} onJump={(h, s) => { props.onJumpToApproval!(h, s); props.onCloseMobile(); }} />
         )}
         <SidebarToolbar query={query} hostConnected={props.hostConnected} onQueryChange={setQuery} onOpenCreator={creator.open} />
         {creator.creating && (
-          <NewSessionDrawer
-            kind={creator.kind}
-            cwd={creator.cwd}
-            busy={creator.busy}
-            error={creator.error}
-            hostConnected={props.hostConnected}
-            onKindChange={creator.setKind}
-            onCwdChange={creator.setCwd}
-            onSubmit={creator.submit}
-            onCancel={() => creator.setCreating(false)}
-          />
+          <NewSessionDrawer kind={creator.kind} cwd={creator.cwd} busy={creator.busy} error={creator.error} hostConnected={props.hostConnected} onKindChange={creator.setKind} onCwdChange={creator.setCwd} onSubmit={creator.submit} onCancel={() => creator.setCreating(false)} />
         )}
-        <div className="sidebar-scroll">
-          <SessionListBody
-            teaSessions={teaSessions}
-            terminalSessions={terminalSessions}
-            activeSessionId={props.activeSessionId}
-            hostConnected={props.hostConnected}
-            hasQuery={query.trim().length > 0}
-            onSelectSession={props.onSelectSession}
-            onKillSession={props.onKillSession}
-            onOpenNewTea={() => creator.open("tea")}
-          />
-        </div>
+        <SidebarScrollBody props={props} teaSessions={teaSessions} terminalSessions={terminalSessions} hasQuery={query.trim().length > 0} onOpenNewTea={() => creator.open("tea")} />
         {props.onOpenHostControl && <LocalHostStatusStrip snapshot={props.localService ?? null} onOpenHostControl={props.onOpenHostControl} />}
         <SidebarFooter theme={props.theme} onToggleTheme={props.onToggleTheme} />
       </aside>

@@ -15,7 +15,9 @@ Operate one or more remote machines running `herdr` (`hc`) + `tea-hc daemon` (wi
 | Diagnose remote relay + E2E link | `tea-hc --host <alias> doctor --json` |
 | Inspect role, capabilities, roots & installed agents | `tea-hc --host <alias> info --json` |
 | Quick shell / git / read-only check | `tea-hc --host <alias> exec --cwd <dir> -- <cmd...>` |
-| Delegate a coding/analysis task to a remote agent | `tea-hc --host <alias> ask --cwd <dir> "<task>"` |
+| Delegate a quick coding/analysis task (sync, <= 5m) | `tea-hc --host <alias> ask --cwd <dir> "<task>"` |
+| Dispatch a long-running coding task (async, up to 6h, reconnectable) | `tea-hc --host <alias> ask --async --timeout 30m --cwd <dir> --json "<task>"` |
+| Track, inspect logs, wait, fetch result, or cancel async tasks | `tea-hc --host <alias> task ls\|status\|logs\|wait\|result\|cancel\|prune` |
 | Upload or download files (up to 64 MiB, SHA-256 verified) | `tea-hc --host <alias> cp <local> :<remote>` / `:<remote> <local>` |
 | Long-lived interactive shell / TUI | `tea-hc --host <alias> new` -> `send` -> `wait --output <marker>` -> `read` -> `kill --yes` |
 
@@ -25,7 +27,7 @@ Always pass `--host <alias>` on every command when managing multiple machines, p
 
 1. **Install or upgrade `tea-hc`** (Linux `amd64`/`arm64` or macOS `arm64`, POSIX-safe):
    ```sh
-   MIN_VER="0.4.0"
+   MIN_VER="0.5.0"
    export PATH="$HOME/.local/bin:$PATH"
    ver_lt() { awk -v a="$1" -v b="$2" 'BEGIN{sub(/^v/,"",a);sub(/^v/,"",b);pa=(index(a,"-")>0);pb=(index(b,"-")>0);sub(/-.*/,"",a);sub(/-.*/,"",b);split(a,x,".");split(b,y,".");for(i=1;i<=3;i++){if(x[i]+0<y[i]+0)exit 0;if(x[i]+0>y[i]+0)exit 1}if(pa&&!pb)exit 0;exit 1}'; }
    CUR_VER="$(tea-hc version --json 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v*\([^"]*\)".*/\1/p' || true)"
@@ -57,22 +59,35 @@ tea-hc --host <alias> exec --cwd /path/to/repo --cmd 'rg -n "TODO" internal/ | h
 ```
 Pipe multiline input via `--stdin`.
 
-### B. Delegate Coding Tasks (`ask`)
+### B. Delegate Coding Tasks (`ask` & Persistent Async `task`)
 ```sh
-# Default (--agent auto): picks tea when installed (full interactive approvals), else first available CLI agent (codex/kimi/agy/claude)
+# Sync mode (short tasks <= 5m): --agent auto picks tea when installed (interactive approvals), else first available CLI agent
 tea-hc --host <alias> ask --cwd /path/to/repo --json "Summarize failing tests and propose a minimal fix"
 
-# Target a specific agent adapter (tea, codex, kimi, agy, claude, acp:codex, acp:claude, acp:pi, acp:openclaw)
-tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --json "Review recent diff"
-tea-hc --host <alias> ask --agent codex --cwd /path/to/repo --session <sessionId> --json "Apply fix #1"
+# Persistent async mode (recommended for tasks > 2m, up to 6h; survives client disconnect)
+TASK_ID=$(tea-hc --host <alias> ask --async --agent codex --cwd /path/to/repo --timeout 30m --idempotency-key fix-auth-1 "Implement OAuth refresh and run full tests")
+tea-hc --host <alias> task status "$TASK_ID" --json
+tea-hc --host <alias> task logs "$TASK_ID" --tail 80
+tea-hc --host <alias> task wait "$TASK_ID" --timeout 30m --json   # reconnects automatically across drops
+tea-hc --host <alias> task result "$TASK_ID" --json
+tea-hc --host <alias> task cancel "$TASK_ID" --yes --json
+tea-hc --host <alias> task ls --json                              # recent tasks (--active for in-flight only)
+tea-hc --host <alias> task prune --older-than 168h --keep 20 --yes --json
+
+# Resume a previous agent session/thread (use sessionId returned by ask / task result)
+tea-hc --host <alias> ask --async --agent codex --cwd /path/to/repo --session <sessionId> "Apply review feedback"
 
 # Keep tea session alive for follow-up turns
 tea-hc --host <alias> ask --agent tea --cwd /path/to/repo --keep "Inspect internal/auth"
 tea-hc --host <alias> ask --session hc:t2 "Now add unit tests for token expiry"
 ```
+- **Unified task state machine**: `queued` -> `running` -> (`pending_interaction` <-> `running`) -> `succeeded` | `failed` | `canceled` | `timed_out` | `interrupted`.
+  - On daemon restart, in-flight tasks transition to `interrupted` and are **never** silently re-executed; inspect `task logs` and `sessionId` before deciding whether to resume or re-submit.
+  - Strict native parsing: exit code `0` with empty or unrecognized output (or non-success JSON `status`) is always marked `failed`, never `succeeded`.
 - **Approvals & exit code `4`**:
-  - `--agent tea` supports full interactive approvals (`approvalSupported: true`): on exit code `4` (`pending_interaction`), the session stays alive—report `sessionId`, `requestId`, and requested action to the user, and wait for explicit approval before `tea-hc --host <alias> respond`.
-  - Non-interactive CLI/ACP adapters (`codex`, `kimi`, `agy`, `claude`, `acp:*`) report `approvalSupported: false`; if an adapter hits a permission gate it exits `4` with `status: "pending_interaction"` and `pendingDetail` so you can escalate to the user.
+  - `--agent tea` supports full interactive approvals (`approvalSupported: true`): on exit code `4` (`pending_interaction`), `teaSessionId` and `pendingRequestId` are returned and the session stays alive—report the requested action to the user and wait for explicit approval before running `tea-hc --host <alias> respond <teaSessionId> <pendingRequestId> ...`, then continue `task wait`.
+  - Non-interactive CLI/ACP adapters (`codex`, `kimi`, `agy`, `claude`, `acp:*`) report `approvalSupported: false` and NEVER auto-approve; if an adapter hits a permission gate it returns `status: "pending_interaction"` (exit `4`) with `pendingDetail` so you can escalate to the user.
+- **Task isolation**: `role=agent` tokens can only list, view, wait on, cancel, or prune tasks they created (within `allowedRoots`); `role=readonly` can inspect tasks/logs within `allowedRoots` but cannot create, cancel, or prune.
 
 ### C. File Transfer (`cp`)
 ```sh
